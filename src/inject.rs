@@ -305,9 +305,11 @@ pub fn force_test(pid: u32) -> String {
     out
 }
 
-/// 是否允许注入这个进程（配置白名单，空 = 允许所有）
+/// 是否允许注入这个进程（配置白名单，空 = 允许所有）。
+/// 这里每探测一次都会被问到，必须用只读加载：`AppConfig::load()` 会顺手写盘，
+/// 之前等于每次探测都重写一遍 config.ini（mtime 一直变，还会让热加载自激成死循环）。
 pub fn enabled_for(proc_name: &str) -> bool {
-    let cfg = crate::config::AppConfig::load();
+    let cfg = crate::config::AppConfig::load_quiet();
     if !cfg.inject_enabled() {
         return false;
     }

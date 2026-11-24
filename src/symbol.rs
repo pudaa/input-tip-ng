@@ -6,7 +6,8 @@
 //!    不会出现半透明"玻璃边框"（之前的做法在四周留 1px 透明边，白底上会看出一圈浅边）；
 //! 2. 关掉 DWM 给顶层窗口加的默认描边与系统圆角；
 //! 3. 字号按「磅」解释（与旧版 AHK 的 s11 一致），再按显示器 DPI 换成设备像素排版；
-//! 4. 显示/隐藏走 120ms 淡入淡出：缓存最后一帧的预乘 alpha 像素，逐帧整体缩放 alpha。
+//! 4. 出现/收起走短促的淡入淡出（缓存最后一帧的预乘 alpha 像素，逐帧整体缩放 alpha），
+//!    状态切换则走「新旧两帧交叉淡化」——总亮度守恒，不会先黑一下再亮起来。
 
 use std::cell::RefCell;
 use std::time::Instant;
@@ -39,9 +40,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ULW_ALPHA, UpdateLayeredWindow,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WNDCLASSW, WINDOW_EX_STYLE, WM_CLOSE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ULW_ALPHA,
+    UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WM_CLOSE, WNDCLASSW, WINDOW_EX_STYLE,
 };
 
 use windows::Win32::Foundation::HINSTANCE;
@@ -52,8 +53,22 @@ const CLASS_NAME: &str = "InputTipNgSymbolWindow";
 /// 文字两侧/上下的内边距（DIP）
 const PAD_X_DIP: f32 = 5.0;
 const PAD_Y_DIP: f32 = 2.0;
-/// 淡入淡出时长（毫秒）
-const FADE_MS: u128 = 120;
+/// 首次出现时从无到有的淡入时长（毫秒）
+const FADE_IN_MS: f32 = 130.0;
+/// 收起时的淡出时长（毫秒）
+const FADE_OUT_MS: f32 = 110.0;
+/// 状态切换（中文↔英文等）时新旧两帧交叉淡化的默认时长（毫秒），可由配置覆盖
+const SWITCH_MS_DEFAULT: u32 = 90;
+static SWITCH_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SWITCH_MS_DEFAULT);
+
+/// 设置状态切换的过渡时长；0 表示立即切换（不做任何过渡）
+pub fn set_switch_ms(ms: u32) {
+    SWITCH_MS.store(ms.min(600), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn switch_ms() -> f32 {
+    SWITCH_MS.load(std::sync::atomic::Ordering::Relaxed) as f32
+}
 
 struct Ctx {
     d2d: ID2D1Factory,
@@ -75,6 +90,8 @@ thread_local! {
     static ANIM: RefCell<Option<Anim>> = RefCell::new(None);
 }
 
+/// 一帧已经排好版的预乘 alpha 位图（屏幕坐标）
+#[derive(Clone)]
 struct Frame {
     pixels: Vec<u8>,
     width: i32,
@@ -84,10 +101,37 @@ struct Frame {
     opacity: u8,
 }
 
-struct Anim {
-    start: Instant,
-    /// true = 淡入，false = 淡出
-    fading_in: bool,
+/// 动画只有三种形态，且同一时刻只有一种在跑：
+/// - Fade：整体不透明度变化，用于出现 / 收起；
+/// - Cross：内容交叉淡化，用于状态切换（旧帧淡出与新帧淡入同时进行，整体不透明度不变）。
+///
+/// 之前状态切换也走 Fade（从 0 重新淡入），旧图标先整块消失再让新图标淡上来，
+/// 观感就是「闪一下」。Cross 让总亮度守恒，切换自然得多。
+enum Anim {
+    Fade {
+        start: Instant,
+        from: f32,
+        to: f32,
+        dur: f32,
+        /// 动画结束时是否真正隐藏窗口
+        hide: bool,
+    },
+    Cross {
+        start: Instant,
+        prev: Frame,
+        /// 交叉淡化时长（毫秒）
+        dur: f32,
+    },
+}
+
+/// 缓出：淡入用它，起步快、收尾软
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// 平滑进出：交叉淡化用它，避免中段「跳」一下
+fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -248,6 +292,106 @@ pub fn create() -> HWND {
     }
 }
 
+/// 当前应当显示的像素：处于交叉淡化时把「切换前」与「切换后」两帧混合起来，
+/// 其余情况就是目标帧本身。
+fn display() -> Option<Frame> {
+    let cur = FRAME.with(|f| f.borrow().clone())?;
+    let cross = ANIM.with(|a| {
+        a.borrow().as_ref().and_then(|anim| match anim {
+            Anim::Cross { start, prev, dur } => Some((prev.clone(), *start, *dur)),
+            _ => None,
+        })
+    });
+    match cross {
+        Some((prev, start, dur)) => {
+            let t = (start.elapsed().as_secs_f32() * 1000.0 / dur.max(1.0)).clamp(0.0, 1.0);
+            Some(compose(&prev, &cur, smoothstep(t)))
+        }
+        None => Some(cur),
+    }
+}
+
+/// 整体不透明度因子（只跟 Fade 有关；交叉淡化期间恒为 1）
+fn fade_factor() -> f32 {
+    ANIM.with(|a| match a.borrow().as_ref() {
+        Some(Anim::Fade { start, from, to, dur, .. }) => {
+            let t = (start.elapsed().as_secs_f32() * 1000.0 / *dur).clamp(0.0, 1.0);
+            // 淡入缓出、淡出缓入，两头都不会突然起停
+            let e = if to > from { ease_out(t) } else { t * t };
+            (from + (to - from) * e).clamp(0.0, 1.0)
+        }
+        _ => 1.0,
+    })
+}
+
+/// 按当前动画状态贴一帧。移动位置、推进动画、首次显示都走这里，
+/// 保证任何一次贴图都带着正确的 alpha（之前 move_to 固定按 1.0 贴，慢速拖动会闪）。
+fn flush(hwnd: HWND) -> bool {
+    let Some(frame) = display() else { return false };
+    blit(hwnd, &frame, fade_factor())
+}
+
+/// 把两帧按权重做交叉淡化。预乘 alpha 下线性插值即可，
+/// 画布取两者的并集，避免尺寸不同的状态（如「漢」与「En」）在过渡时被裁掉一角。
+fn compose(prev: &Frame, cur: &Frame, t: f32) -> Frame {
+    let left = prev.x.min(cur.x);
+    let top = prev.y.min(cur.y);
+    let right = (prev.x + prev.width).max(cur.x + cur.width);
+    let bottom = (prev.y + prev.height).max(cur.y + cur.height);
+    let width = (right - left).max(1);
+    let height = (bottom - top).max(1);
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    accumulate(&mut pixels, width, height, (left, top), prev, 1.0 - t);
+    accumulate(&mut pixels, width, height, (left, top), cur, t);
+    Frame { pixels, width, height, x: left, y: top, opacity: cur.opacity }
+}
+
+/// 把 src 按屏幕坐标对齐到画布原点 origin，累加 weight 份
+fn accumulate(dst: &mut [u8], dw: i32, dh: i32, origin: (i32, i32), src: &Frame, weight: f32) {
+    if weight <= 0.0 {
+        return;
+    }
+    let ox = src.x - origin.0;
+    let oy = src.y - origin.1;
+    for y in 0..src.height {
+        let ty = oy + y;
+        if !(0..dh).contains(&ty) {
+            continue;
+        }
+        for x in 0..src.width {
+            let tx = ox + x;
+            if !(0..dw).contains(&tx) {
+                continue;
+            }
+            let si = ((y * src.width + x) * 4) as usize;
+            let di = ((ty * dw + tx) * 4) as usize;
+            for c in 0..4 {
+                let v = dst[di + c] as f32 + src.pixels[si + c] as f32 * weight;
+                dst[di + c] = v.min(255.0) as u8;
+            }
+        }
+    }
+}
+
+/// 显示分层窗口，只调层级不动几何。
+///
+/// 这里必须带 SWP_NOSIZE | SWP_NOMOVE：只给 SWP_NOACTIVATE 的话，等于要求系统
+/// 把窗口挪到 (0,0) 并缩成 0×0，分层内容会被清掉一帧，再接上淡入就是「先闪一下」。
+fn ensure_visible(hwnd: HWND) {
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 /// 把预乘 alpha 的像素按 factor 缩放后贴到分层窗口
 fn blit(hwnd: HWND, frame: &Frame, factor: f32) -> bool {
     let factor = factor.clamp(0.0, 1.0);
@@ -317,6 +461,9 @@ fn blit(hwnd: HWND, frame: &Frame, factor: f32) -> bool {
 }
 
 /// 显示文字牌。size 单位是磅（与旧版 AHK 的 s11 一致），dpi 用前台窗口的真实 DPI。
+///
+/// `pos` 是调用方算好的屏幕坐标（鼠标模式用），给了就直接画在那里；
+/// 不给则按光标右缘垂直居中摆放。
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     hwnd: HWND,
@@ -331,6 +478,7 @@ pub fn show(
     corner: f32,
     caret: &RECT,
     dpi: u32,
+    pos: Option<(i32, i32)>,
 ) -> Option<(i32, i32, i32, i32)> {
     if hwnd.0.is_null() || text.is_empty() {
         return None;
@@ -462,10 +610,17 @@ pub fn show(
                 crate::log::error("symbol", &format!("EndDraw 失败: {e}"));
             }
 
-            // 摆在光标右侧并垂直居中（老大要求：右侧、跟随光标）
-            let caret_h = (caret.bottom - caret.top).max(1);
-            let x = caret.right + (offset.0 as f32 * scale).round() as i32;
-            let y = caret.top + (caret_h - h_px) / 2;
+            // 位置：调用方给了坐标就用它（鼠标模式），否则摆在光标右缘并垂直居中
+            let (x, y) = match pos {
+                Some((px, py)) => (px, py),
+                None => {
+                    let caret_h = (caret.bottom - caret.top).max(1);
+                    (
+                        caret.right + (offset.0 as f32 * scale).round() as i32,
+                        caret.top + (caret_h - h_px) / 2,
+                    )
+                }
+            };
 
             let mut pixels = vec![0u8; (w_px * h_px * 4) as usize];
             if !bits.is_null() {
@@ -491,25 +646,34 @@ pub fn show(
     });
 
     let frame = rendered.flatten()?;
-    let x = frame.x;
-    let y = frame.y;
-    let w = frame.width;
-    let h = frame.height;
-    FRAME.with(|f| *f.borrow_mut() = Some(frame));
+    let (x, y, w, h) = (frame.x, frame.y, frame.width, frame.height);
 
-    // 先以 alpha=0 贴上去再淡入，避免第一帧闪一下
-    FRAME.with(|f| {
-        if let Some(frame) = f.borrow().as_ref() {
-            let _ = blit(hwnd, frame, 0.0);
-        }
-    });
-    unsafe {
-        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE);
-    }
+    // 换内容之前先看现在屏幕上是什么：已经显示着（且不是正在收起）就走交叉淡化，
+    // 让旧帧淡出与新帧淡入同时进行，整体不透明度不变；
+    // 之前一律从 alpha=0 重新淡入，中英切换就是「旧图标整块消失 → 新图标从零渐显」。
+    let previous = display();
+    let fading_out =
+        ANIM.with(|a| matches!(a.borrow().as_ref(), Some(Anim::Fade { to, .. }) if *to <= 0.0));
+    let from = if fading_out { fade_factor() } else { 0.0 };
+
+    FRAME.with(|f| *f.borrow_mut() = Some(frame));
+    let dur = switch_ms();
     ANIM.with(|a| {
-        *a.borrow_mut() = Some(Anim { start: Instant::now(), fading_in: true });
+        *a.borrow_mut() = match previous {
+            // 已经显示着：内容换掉，画面整体不透明度不动
+            Some(prev) if !fading_out && dur > 0.0 => {
+                Some(Anim::Cross { start: Instant::now(), prev, dur })
+            }
+            // switch_ms=0：立即切换，不做过渡（有些人不喜欢任何动效）
+            Some(_) if !fading_out => None,
+            // 从无到有（或正在收起又出现）：从当前 alpha 接着淡入
+            _ => Some(Anim::Fade { start: Instant::now(), from, to: 1.0, dur: FADE_IN_MS, hide: false }),
+        };
     });
+    // 先按起始状态贴一帧（交叉淡化在 t=0 时就是旧帧本身），再让窗口可见，
+    // 这样屏幕上不会出现「凭空全亮」的一帧
+    let _ = flush(hwnd);
+    ensure_visible(hwnd);
     Some((x, y, w, h))
 }
 
@@ -523,52 +687,85 @@ pub fn current_pos() -> Option<(i32, i32)> {
     FRAME.with(|f| f.borrow().as_ref().map(|frame| (frame.x, frame.y)))
 }
 
-/// 只移动位置，不重新排版（补间动画每帧调用）
+/// 只移动位置，不重新排版（补间动画每帧调用）。
+/// 贴图统一走 flush，带着当前动画的 alpha —— 之前这里固定按 1.0 贴，
+/// 于是慢速拖动时淡入还没做完就被补间「提到全亮」，看着就是闪一下再渐显。
 pub fn move_to(hwnd: HWND, x: i32, y: i32) -> bool {
     if hwnd.0.is_null() {
         return false;
     }
-    let mut moved = false;
-    FRAME.with(|f| {
+    let moved = FRAME.with(|f| {
         let mut slot = f.borrow_mut();
-        if let Some(frame) = slot.as_mut() {
-            frame.x = x;
-            frame.y = y;
-            let _ = blit(hwnd, frame, 1.0);
-            moved = true;
+        match slot.as_mut() {
+            Some(frame) => {
+                let (dx, dy) = (x - frame.x, y - frame.y);
+                frame.x = x;
+                frame.y = y;
+                // 交叉淡化期间旧帧也在屏幕上，得跟着一起挪，否则过渡里两张牌会错位
+                ANIM.with(|a| {
+                    let mut slot = a.borrow_mut();
+                    if let Some(Anim::Cross { prev, .. }) = slot.as_mut() {
+                        prev.x += dx;
+                        prev.y += dy;
+                    }
+                });
+                true
+            }
+            None => false,
         }
     });
+    if moved {
+        let _ = flush(hwnd);
+    }
     moved
 }
 
 /// 每帧推进动画：返回是否需要继续调用
 pub fn tick_animation(hwnd: HWND) -> bool {
-    let anim = ANIM.with(|a| {
-        let slot = a.borrow();
-        slot.as_ref().map(|anim| (anim.start, anim.fading_in))
-    });
-    let Some((start, fading_in)) = anim else { return false };
-
-    let elapsed = start.elapsed().as_millis();
-    let t = (elapsed as f32 / FADE_MS as f32).clamp(0.0, 1.0);
-    let factor = if fading_in { t } else { 1.0 - t };
-    FRAME.with(|f| {
-        if let Some(frame) = f.borrow().as_ref() {
-            let _ = blit(hwnd, frame, factor);
-        }
-    });
-
-    if t >= 1.0 {
-        ANIM.with(|a| *a.borrow_mut() = None);
-        if !fading_in {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_HIDE);
-            }
-            FRAME.with(|f| *f.borrow_mut() = None);
-        }
-        return false;
+    // 先算这一拍是否跑完，再决定是继续贴帧还是收尾
+    enum Phase {
+        Idle,
+        Running,
+        Done,
     }
-    true
+    let phase = ANIM.with(|a| match a.borrow().as_ref() {
+        None => Phase::Idle,
+        Some(anim) => {
+            let (start, dur) = match anim {
+                Anim::Fade { start, dur, .. } => (*start, *dur),
+                Anim::Cross { start, dur, .. } => (*start, *dur),
+            };
+            let t = (start.elapsed().as_secs_f32() * 1000.0 / dur).clamp(0.0, 1.0);
+            if t >= 1.0 { Phase::Done } else { Phase::Running }
+        }
+    });
+
+    match phase {
+        Phase::Idle => false,
+        Phase::Running => {
+            let _ = flush(hwnd);
+            true
+        }
+        Phase::Done => {
+            let hide = ANIM.with(|a| {
+                let slot = a.borrow();
+                matches!(slot.as_ref(), Some(Anim::Fade { hide: true, .. }))
+            });
+            ANIM.with(|a| *a.borrow_mut() = None);
+            if hide {
+                // 不能再贴一帧：此刻动画已清空，flush 会按 factor=1 贴成「全亮」再隐藏，
+                // 又是一次闪。最后一帧本来就接近透明，直接藏起来最干净。
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_HIDE);
+                }
+                FRAME.with(|f| *f.borrow_mut() = None);
+            } else {
+                // 交叉淡化定格在新帧，淡入落到全不透明
+                let _ = flush(hwnd);
+            }
+            false
+        }
+    }
 }
 
 /// 开始淡出（真正隐藏由 tick_animation 在动画结束时执行）
@@ -580,7 +777,17 @@ pub fn begin_hide(hwnd: HWND) -> bool {
     if !has_frame {
         return false;
     }
-    ANIM.with(|a| *a.borrow_mut() = Some(Anim { start: Instant::now(), fading_in: false }));
+    // 从当前实际不透明度接着往下落，避免正在淡入的牌被一把掐到 1 再淡出
+    let from = fade_factor();
+    ANIM.with(|a| {
+        *a.borrow_mut() = Some(Anim::Fade {
+            start: Instant::now(),
+            from,
+            to: 0.0,
+            dur: FADE_OUT_MS,
+            hide: true,
+        })
+    });
     true
 }
 

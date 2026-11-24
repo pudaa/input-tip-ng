@@ -124,7 +124,10 @@ fn page_items(page: usize) -> Vec<Row> {
             ("symbol", "size", "字号（磅）", Kind::Slider { min: 8.0, max: 24.0 }),
             ("symbol", "corner", "圆角", Kind::Slider { min: 0.0, max: 12.0 }),
             ("symbol", "opacity", "不透明度", Kind::Slider { min: 30.0, max: 100.0 }),
-            ("symbol", "offset_x", "距光标右缘", Kind::Slider { min: -20.0, max: 40.0 }),
+            ("symbol", "offset_x", "光标右缘间距", Kind::Slider { min: -20.0, max: 40.0 }),
+            // 鼠标模式的间距：调这里立刻生效（常驻进程会热加载配置）
+            ("symbol", "mouse_offset_x", "鼠标右缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
+            ("symbol", "mouse_offset_y", "鼠标下缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
             ("symbol", "hide_delay_ms", "停留时间", Kind::Slider { min: 500.0, max: 6000.0 }),
         ],
         _ => vec![

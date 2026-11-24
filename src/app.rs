@@ -58,6 +58,17 @@ struct Runtime {
     last_move: Option<Instant>,
     /// 位置补间：起止点与开始时间
     tween: Option<(i32, i32, i32, i32, Instant)>,
+    /// 鼠标模式「已经认下的目标点」：指针在它附近抖动时不更新，避免牌子跟着颤
+    anchor: Option<(i32, i32)>,
+    /// 已经画到屏幕上的外观（文字, 底色）：一样就不重排，避免状态抖动引起闪烁
+    last_drawn: Option<(String, u32)>,
+    /// 上一次读到的配置内容：内容变了才热加载（比 mtime 稳，不会被「往同一个文件里
+    /// 写同样内容」这种自激操作带进死循环）
+    cfg_text: Option<String>,
+    /// 热加载的检查节流（每 400ms 最多 stat 一次）
+    cfg_check: Option<Instant>,
+    /// SetTimer 的当前周期，配置里改了轮询间隔要重设定时器
+    poll_ms: u32,
 }
 
 /// 距离上一次键盘/鼠标输入过了多久
@@ -106,6 +117,38 @@ fn hide(rt: &mut Runtime) {
     rt.last_show = None;
 }
 
+fn config_text() -> Option<String> {
+    std::fs::read_to_string(crate::log::root_dir().join("config.ini")).ok()
+}
+
+/// 重新读配置并换掉运行时的主题、文字、规则。
+/// 清掉 last_state/last_caret 是为了让下一拍重排一次，改完字号间距能立刻在屏幕上看到。
+fn reload_config(rt: &mut Runtime) {
+    let cfg = AppConfig::load_quiet();
+    rt.theme = cfg.symbol_theme();
+    symbol::set_switch_ms(rt.theme.switch_ms);
+    rt.styles = ALL_STATES
+        .iter()
+        .map(|s| (*s, cfg.symbol_text(*s), cfg.symbol_bg(*s)))
+        .collect();
+    rt.hide_rules = cfg.rules_hide();
+    rt.show_rules = cfg.rules_show();
+    rt.idle_limit_ms = cfg.idle_limit_ms();
+    rt.last_state = None;
+    rt.last_caret = None;
+    // 间距/字号可能变了：目标点和「已经画过的样子」都作废，下一次按新配置重新落点
+    rt.anchor = None;
+    rt.last_drawn = None;
+
+    let poll = cfg.poll_interval_ms();
+    if poll != rt.poll_ms {
+        rt.poll_ms = poll;
+        let main = HWND(rt.window as *mut core::ffi::c_void);
+        let _ = unsafe { SetTimer(Some(main), 1, poll, None) };
+    }
+    log::info("config", "检测到配置变化，已热加载");
+}
+
 /// 一拍：判断该不该显示、显示什么
 fn tick() {
     let mut guard = match RT.lock() {
@@ -117,6 +160,16 @@ fn tick() {
     // 先推进淡入淡出；没有动画时几乎零开销
     let _ = symbol::tick_animation(hwnd_of(rt));
 
+    // 配置热加载：设置窗口一改就生效（调间距/字号不用重启常驻进程）
+    if rt.cfg_check.map(|t| t.elapsed().as_millis() >= 400).unwrap_or(true) {
+        rt.cfg_check = Some(Instant::now());
+        let text = config_text();
+        if text.is_some() && text != rt.cfg_text {
+            rt.cfg_text = text;
+            reload_config(rt);
+        }
+    }
+
     // 位置补间：90ms ease-out，做出「跟手」的动效而不是瞬移
     if let Some((fx, fy, tx, ty, start)) = rt.tween {
         let t = (start.elapsed().as_millis() as f32 / 90.0).clamp(0.0, 1.0);
@@ -127,6 +180,11 @@ fn tick() {
         if t >= 1.0 {
             rt.tween = None;
         }
+    }
+
+    // 牌子不在屏幕上时不留旧目标点：下次出现要按指针实际位置重新落点，不受死区影响
+    if rt.last_show.is_none() {
+        rt.anchor = None;
     }
 
     // 用户静止超过 idle_limit_ms 就收起提示：点开窗口不该冒出来
@@ -253,96 +311,118 @@ fn tick() {
     }
 
     let changed = state_changed || moved;
-
-    // 状态没变、只是光标移动：不重新排版也不重新淡入，直接把已有的牌子补间平移过去
-    if !state_changed && moved && rt.last_show.is_some() {
-        if let Some((_w, h)) = symbol::current_size() {
-            let scale = unsafe {
-                let d = windows::Win32::UI::HiDpi::GetDpiForWindow(fg);
-                if d == 0 { 1.25 } else { d as f32 / 96.0 }
-            };
-            let caret_h = (caret_rect.bottom - caret_rect.top).max(1);
-            let (tx, ty) = if use_mouse {
-                (
-                    caret_rect.left + (rt.theme.mouse_offset_x as f32 * scale).round() as i32,
-                    caret_rect.top + (rt.theme.mouse_offset_y as f32 * scale).round() as i32,
-                )
-            } else {
-                (
-                    caret_rect.right + (rt.theme.offset_x as f32 * scale).round() as i32,
-                    caret_rect.top + (caret_h - h) / 2,
-                )
-            };
-            if let Some((px, py)) = symbol::current_pos() {
-                if (px - tx).abs() + (py - ty).abs() > 1 {
-                    rt.tween = Some((px, py, tx, ty, Instant::now()));
-                }
-            }
-            rt.last_caret = Some(caret_rect);
-            rt.last_show = Some(Instant::now());
-            return;
-        }
-    }
-
     let now = Instant::now();
+
     if changed {
+        // 画什么状态，只认「已经确认过的」那一个：单纯因为光标移动而重排时，
+        // 不该顺手把还没过防抖窗口的抖动状态画上去（Chromium 系程序的转换码会
+        // 几十毫秒地跳一下，跳一下换一次图标看起来就是闪）。
+        // 已经从屏幕上收起时按当前状态画 —— 反正还没露面，不存在跳变。
+        let draw_state = if state_changed || rt.last_show.is_none() {
+            state
+        } else {
+            rt.last_state.unwrap_or(state)
+        };
         let (text, bg) = rt
             .styles
             .iter()
-            .find(|(s, _, _)| *s == state)
+            .find(|(s, _, _)| *s == draw_state)
             .map(|(_, t, b)| (t.clone(), *b))
-            .unwrap_or_else(|| (state.key().to_string(), 0x808080));
+            .unwrap_or_else(|| (draw_state.key().to_string(), 0x808080));
 
-        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(fg) };
-        let shown = symbol::show(
-            hwnd_of(rt),
-            &text,
-            bg,
-            rt.theme.fg,
-            &rt.theme.font,
-            rt.theme.size,
-            rt.theme.weight,
-            rt.theme.opacity,
-            (rt.theme.offset_x, rt.theme.offset_y),
-            rt.theme.corner,
-            &caret_rect,
-            if dpi == 0 { 96 } else { dpi },
-        );
-        if let Some((mut x, mut y, w, h)) = shown {
-            if use_mouse {
-                let scale = if dpi == 0 { 1.25 } else { dpi as f32 / 96.0 };
-                x = caret_rect.left + (rt.theme.mouse_offset_x as f32 * scale).round() as i32;
-                y = caret_rect.top + (rt.theme.mouse_offset_y as f32 * scale).round() as i32;
-                let _ = symbol::move_to(hwnd_of(rt), x, y);
-            }
-            let from = symbol::current_pos();
-            if let Some((px, py)) = from {
-                let (dx, dy) = ((x - px).abs(), (y - py).abs());
-                if dx + dy > 2 && dx + dy < 400 {
-                    rt.tween = Some((px, py, x, y, Instant::now()));
+        // 外观没变（状态抖了一下，或者只是光标挪了位置）就不重排 —— 重排意味着重播动画，
+        // 而屏幕上本来就是这个样子，白闪一下纯属浪费
+        let same_look =
+            rt.last_drawn.as_ref().map(|(t, b)| *t == text && *b == bg).unwrap_or(false);
+        let need_paint = !same_look || rt.last_show.is_none() || symbol::current_size().is_none();
+
+        let dpi_raw = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(fg) };
+        let dpi = if dpi_raw == 0 { 96 } else { dpi_raw };
+        let scale = dpi as f32 / 96.0;
+        // 鼠标模式的落点：贴着指针右下角。
+        // 再加一道抖动死区 —— 人手（尤其慢速移动时）有 ±1px、几十赫兹的细微颤动，
+        // 直接跟着走，牌子就会一直微微颤。这里维护一个「已经认下的目标点」，
+        // 只有当指针偏离它超过 jitter_px 才换目标，1px 级的来回就完全不动。
+        let target = if use_mouse {
+            let raw = (
+                caret_rect.left + (rt.theme.mouse_offset_x as f32 * scale).round() as i32,
+                caret_rect.top + (rt.theme.mouse_offset_y as f32 * scale).round() as i32,
+            );
+            let band = rt.theme.jitter_px.max(0);
+            match rt.anchor {
+                // 还在死区里：沿用旧目标点，牌子的位置和动画都不动
+                Some((ax, ay)) if (raw.0 - ax).abs() <= band && (raw.1 - ay).abs() <= band => {
+                    Some((ax, ay))
+                }
+                _ => {
+                    rt.anchor = Some(raw);
+                    Some(raw)
                 }
             }
-            log::write(
-                "app",
-                "debug",
-                &format!(
-                    "文字牌显示于 ({x},{y}) {w}x{h}，caret=({},{}) src={}",
-                    caret_rect.left,
-                    caret_rect.top,
-                    if use_mouse { "mouse" } else { crate::caret::source() }
-                ),
+        } else {
+            None
+        };
+
+        if need_paint {
+            // 一次画到位：之前是「先按光标逻辑画在一处，再立刻 move_to 到鼠标右下角」，
+            // 那次重贴是全不透明的，正好盖掉淡入的中间帧 —— 这是慢速拖动闪烁的另一半原因。
+            let shown = symbol::show(
+                hwnd_of(rt),
+                &text,
+                bg,
+                rt.theme.fg,
+                &rt.theme.font,
+                rt.theme.size,
+                rt.theme.weight,
+                rt.theme.opacity,
+                (rt.theme.offset_x, rt.theme.offset_y),
+                rt.theme.corner,
+                &caret_rect,
+                dpi,
+                target,
             );
+            if let Some((x, y, w, h)) = shown {
+                log::write(
+                    "app",
+                    "debug",
+                    &format!(
+                        "文字牌显示于 ({x},{y}) {w}x{h}，caret=({},{}) src={}",
+                        caret_rect.left,
+                        caret_rect.top,
+                        if use_mouse { "mouse" } else { crate::caret::source() }
+                    ),
+                );
+            }
+            rt.last_drawn = Some((text, bg));
+
+            // 托盘提示跟着状态走，只有状态变化时才调用 Shell_NotifyIcon
+            if rt.last_tip_state != draw_state.key() {
+                rt.last_tip_state = draw_state.key();
+                let tip = format!("input-tip-ng · {}", draw_state.key());
+                let main = HWND(rt.window as *mut core::ffi::c_void);
+                let _ = tray::update_tip(main, &tip);
+            }
         }
-        rt.last_state = Some(state);
+        // 记下的必须是「画上去的那个」：否则把一次抖动记成新状态，
+        // 等它抖回来时又会被当成一次真变化，白重排一遍
+        rt.last_state = Some(draw_state);
         rt.last_caret = Some(caret_rect);
         rt.last_show = Some(now);
 
-        // 托盘提示跟着状态走，只有状态变化时才调用 Shell_NotifyIcon
-        if rt.last_tip_state != state.key() {
-            rt.last_tip_state = state.key();
-            let tip = format!("input-tip-ng · {}", state.key());
-            let main = HWND(rt.window as *mut core::ffi::c_void);
-            let _ = tray::update_tip(main, &tip);
+        // 位置每拍都可能变，统一走 90ms ease-out 补间，不要瞬移
+        let caret_h = (caret_rect.bottom - caret_rect.top).max(1);
+        let frame_h = symbol::current_size().map(|(_w, h)| h).unwrap_or(0);
+        let (tx, ty) = match target {
+            Some(p) => p,
+            None => (
+                caret_rect.right + (rt.theme.offset_x as f32 * scale).round() as i32,
+                caret_rect.top + (caret_h - frame_h) / 2,
+            ),
+        };
+        if let Some((px, py)) = symbol::current_pos() {
+            if (px - tx).abs() + (py - ty).abs() > 1 {
+                rt.tween = Some((px, py, tx, ty, Instant::now()));
+            }
         }
     } else if let Some(shown_at) = rt.last_show {
         if now.duration_since(shown_at).as_millis() as u64 >= rt.theme.hide_delay_ms {
@@ -475,6 +555,7 @@ pub fn run(autostarted: bool) -> i32 {
     let _ = log::ensure_dirs();
     let cfg = AppConfig::load();
     let theme = cfg.symbol_theme();
+    symbol::set_switch_ms(theme.switch_ms);
     let styles: Vec<(InputState, String, u32)> = ALL_STATES
         .iter()
         .map(|s| (*s, cfg.symbol_text(*s), cfg.symbol_bg(*s)))
@@ -608,6 +689,11 @@ pub fn run(autostarted: bool) -> i32 {
                 log_at: None,
                 last_move: None,
                 tween: None,
+                anchor: None,
+                last_drawn: None,
+                cfg_text: config_text(),
+                cfg_check: None,
+                poll_ms: poll_ms,
             });
         }
 

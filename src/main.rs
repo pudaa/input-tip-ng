@@ -48,7 +48,8 @@ input-tip-ng —— InputTip 的 Rust 重写版
   input-tip-ng --ia2-test <HWND>    对指定窗口做 IAccessible2 光标探测（不要求它在最前）
   input-tip-ng --inject-test <pid>    对指定进程验证注入式光标读取链路
   input-tip-ng --settings           打开设置窗口
-  input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌（校色/校字号用）
+  input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌（校色/校字号用）；
+                                     逗号分隔多个状态可交替刷新，比如 --preview CN,EN
   input-tip-ng --version             显示版本
   input-tip-ng --help                显示本帮助
 ";
@@ -218,7 +219,9 @@ fn cmd_check() -> ExitCode {
     }
 }
 
-/// 预览：在屏幕固定位置显示 8 秒文字牌，便于用截图核对颜色、字号与圆角
+/// 预览：在屏幕固定位置显示 8 秒文字牌，便于用截图核对颜色、字号与圆角。
+///
+/// 传多个状态（如 `--preview CN,EN`）会交替刷新，用来肉眼核对中英切换的过渡是否顺。
 fn cmd_preview(state_key: &str) -> ExitCode {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -227,9 +230,15 @@ fn cmd_preview(state_key: &str) -> ExitCode {
 
     let cfg = config::AppConfig::load();
     let theme = cfg.symbol_theme();
-    let state = state::InputState::from_key(state_key).unwrap_or(state::InputState::Cn);
-    let text = cfg.symbol_text(state);
-    let bg = cfg.symbol_bg(state);
+    symbol::set_switch_ms(theme.switch_ms);
+    let mut shots: Vec<(String, u32, &'static str)> = Vec::new();
+    for key in state_key.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let state = state::InputState::from_key(key).unwrap_or(state::InputState::Cn);
+        shots.push((cfg.symbol_text(state), cfg.symbol_bg(state), state.key()));
+    }
+    if shots.is_empty() {
+        shots.push(("En".to_string(), 0x87CEFA, "EN"));
+    }
 
     let hwnd = symbol::create();
     if hwnd.0.is_null() {
@@ -248,27 +257,32 @@ fn cmd_preview(state_key: &str) -> ExitCode {
             std::env::temp_dir().join("itng-preview.bmp"),
         );
     }
-    let rect = symbol::show(
-        hwnd,
-        &text,
-        bg,
-        theme.fg,
-        &theme.font,
-        theme.size,
-        theme.weight,
-        theme.opacity,
-        (theme.offset_x, theme.offset_y),
-        theme.corner,
-        &caret,
-        dpi,
-    );
 
-    if let Ok(rect_path) = std::env::var("ITNG_PREVIEW_RECT") {
-        // 窗口句柄的坐标会被 DPI 虚拟化，这里直接把渲染时的物理坐标交给外部截图脚本
-        if let Some((x, y, w, h)) = rect {
-            let _ = std::fs::write(rect_path, format!("{x} {y} {w} {h}"));
+    let rect_path = std::env::var("ITNG_PREVIEW_RECT").ok();
+    let mut shown_at = std::time::Instant::now();
+    let mut next = 1usize;
+    let mut show_one = |shot: &(String, u32, &'static str), path: Option<&String>| {
+        let rect = symbol::show(
+            hwnd,
+            &shot.0,
+            shot.1,
+            theme.fg,
+            &theme.font,
+            theme.size,
+            theme.weight,
+            theme.opacity,
+            (theme.offset_x, theme.offset_y),
+            theme.corner,
+            &caret,
+            dpi,
+            None,
+        );
+        if let (Some(path), Some((x, y, w, h))) = (path, rect) {
+            // 窗口句柄的坐标会被 DPI 虚拟化，这里直接把渲染时的物理坐标交给外部截图脚本
+            let _ = std::fs::write(path, format!("{x} {y} {w} {h}"));
         }
-    }
+    };
+    show_one(&shots[0], rect_path.as_ref());
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     let mut msg = MSG::default();
@@ -276,12 +290,23 @@ fn cmd_preview(state_key: &str) -> ExitCode {
         while std::time::Instant::now() < deadline {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                DispatchMessageW(&mut msg);
             }
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            // 预览也要推进动画，否则一直停在淡入的第一帧（alpha=0，什么都看不见）
+            let _ = symbol::tick_animation(hwnd);
+            if shots.len() > 1 && shown_at.elapsed().as_millis() >= 1200 {
+                shown_at = std::time::Instant::now();
+                let shot = &shots[next % shots.len()];
+                next += 1;
+                show_one(shot, rect_path.as_ref());
+                println!("预览切换 → {}", shot.2);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
-    println!("预览结束（状态 {}，文字 {}，底色 0x{:06X}）", state.key(), text, bg);
+    for (text, bg, key) in &shots {
+        println!("预览结束（状态 {key}，文字 {text}，底色 0x{bg:06X}）");
+    }
     ExitCode::SUCCESS
 }
 

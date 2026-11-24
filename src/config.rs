@@ -32,9 +32,15 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("symbol", "offset_y", "-20"),
     // caret = 跟随文本光标；mouse = 跟随鼠标右下角；auto = 有真光标跟光标、否则跟鼠标
     ("symbol", "follow", "auto"),
-    ("symbol", "mouse_offset_x", "18"),
-    ("symbol", "mouse_offset_y", "18"),
+    // 鼠标模式的偏移：贴着指针右下角，太大就会和指针「拆成两组」
+    ("symbol", "mouse_offset_x", "12"),
+    ("symbol", "mouse_offset_y", "12"),
+    // 抖动死区（像素）：指针在「已认下的点」附近这个范围内来回时牌子不跟，
+    // 用来滤掉人手腕的细微颤动。0 = 完全跟手（会跟着抖）
+    ("symbol", "jitter_px", "2"),
     ("symbol", "hide_delay_ms", "2500"),
+    // 状态切换（中↔英）的过渡时长：0 = 立即切换，30~120 之间比较自然
+    ("symbol", "switch_ms", "90"),
     ("symbol", "corner", "7"),
     ("symbol", "fg", "0xFFFFFF"),
     ("symbol", "text.CN", "漢"),
@@ -186,9 +192,13 @@ pub struct SymbolTheme {
     pub follow: FollowMode,
     pub mouse_offset_x: i32,
     pub mouse_offset_y: i32,
+    /// 抖动死区（物理像素）：指针偏离已认下的目标点超过它才更新
+    pub jitter_px: i32,
     pub hide_delay_ms: u64,
     pub corner: f32,
     pub fg: u32,
+    /// 状态切换的过渡时长（毫秒），0 = 立即切换
+    pub switch_ms: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -199,20 +209,25 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn load() -> Self {
+        let cfg = Self::load_quiet();
+        let _ = cfg.save();
+        cfg
+    }
+
+    /// 只读加载：缺失键只在内存里补默认值，不写盘。
+    /// 常驻进程用它热加载 —— 写盘会改文件时间，热加载会被自己的写入反复触发。
+    pub fn load_quiet() -> Self {
         let path = crate::log::root_dir().join("config.ini");
         let mut ini = match fs::read_to_string(&path) {
             Ok(text) => Ini::parse(&text),
             Err(_) => default_ini(),
         };
-        // 补齐缺失键：升级后新加的配置项自动出现默认值，不覆盖用户已有值
         for (section, key, value) in DEFAULT_ENTRIES {
             if ini.get(section, key).is_none() {
                 ini.set(section, key, value);
             }
         }
-        let cfg = AppConfig { path, ini };
-        let _ = cfg.save();
-        cfg
+        AppConfig { path, ini }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -287,10 +302,12 @@ impl AppConfig {
                 "caret" => FollowMode::Caret,
                 _ => FollowMode::Auto,
             },
-            mouse_offset_x: num("mouse_offset_x", 18.0) as i32,
-            mouse_offset_y: num("mouse_offset_y", 18.0) as i32,
+            mouse_offset_x: num("mouse_offset_x", 12.0) as i32,
+            mouse_offset_y: num("mouse_offset_y", 12.0) as i32,
+            jitter_px: num("jitter_px", 2.0).clamp(0.0, 20.0) as i32,
             hide_delay_ms: num("hide_delay_ms", 500.0).max(0.0) as u64,
             corner: num("corner", 6.0).max(0.0),
+            switch_ms: num("switch_ms", 90.0).clamp(0.0, 600.0) as u32,
             fg: self
                 .ini
                 .get("symbol", "fg")

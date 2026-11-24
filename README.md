@@ -10,7 +10,8 @@ InputTip 的 Rust 重写版。沿用「读当前输入法状态 → 在光标旁
 
 ![CN](docs/images/chip-cn.png) ![EN](docs/images/chip-en.png) ![CAPS](docs/images/chip-caps.png)
 
-用 `input-tip-ng --preview CN` 可以在屏幕上预览一次，配色、字号、圆角都取自 config.ini。
+用 `input-tip-ng --preview CN` 可以在屏幕上预览一次，配色、字号、圆角都取自 config.ini；
+`--preview CN,EN` 会交替刷新，用来核对中英切换的过渡是否顺。
 
 ## 为什么重写而不是改旧版
 
@@ -61,7 +62,7 @@ input-tip-ng --check-autostart     检查自启状态并自愈（退出码 0 表
 input-tip-ng --exit                通知正在运行的实例退出
 input-tip-ng --probe               打印前台进程/状态/caret 探测详情（排障用）
 input-tip-ng --migrate <旧配置>    从旧版 InputTip 的 config.ini 迁移文字牌/白名单/运行参数
-input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌
+input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌（可传多个状态交替刷新，如 CN,EN）
 input-tip-ng --version / --help
 ```
 
@@ -97,12 +98,27 @@ exes=chrome.exe,Code.exe
 | 值 | 行为 |
 | --- | --- |
 | `caret` | 只跟文本光标；取不到就不显示 |
-| `mouse` | 跟随鼠标右下角，偏移由 `mouse_offset_x` / `mouse_offset_y` 控制（默认 18 / 18） |
+| `mouse` | 跟随鼠标右下角，偏移由 `mouse_offset_x` / `mouse_offset_y` 控制（默认 12 / 12，按 DPI 缩放） |
 | `auto`（默认） | 拿到真实文本光标就跟光标；只有锚点（输入框边缘）或完全取不到时改跟鼠标 |
 
 浏览器与 Electron 应用（Chrome、Edge、Typora、VS Code）默认不打开无障碍树，
 UIA 常常只给文本范围不给包围盒；`auto` 在这些程序里会自动退回鼠标跟随，
 不会再把牌子钉在输入框右边或窗口左上角。鼠标跟随复用同一套 90ms ease-out 补间。
+
+## 出现、收起与切换
+
+- 出现：从 0 淡入 130ms；收起：淡出 110ms。
+- 状态切换（中↔英等）：新旧两帧**交叉淡化** `[symbol] switch_ms`（默认 90ms）。
+  整块牌子的不透明度全程不变，所以不会出现「旧图标先消失、新图标再从零渐显」那种闪一下。
+  设成 `0` 就是立即切换，不做任何过渡。
+- 只在**外观真的变了**的时候才重排：状态抖动（Chromium 系程序的转换码会几十毫秒地跳）、
+  或者仅仅光标挪了位置，都只走补间平移，不重播动画。
+- 鼠标跟随有一道**抖动死区** `[symbol] jitter_px`（默认 2 像素）：指针偏离「已认下的目标点」
+  超过它才更新落点。人手慢速移动时有 ±1px、几十赫兹的细微颤动，直接跟会让牌子一直微微颤；
+  加了死区之后实测指针抖 2px、牌子纹丝不动，而真移动仍然是 1~2px 的连续滑行（不会一格一格跳）。
+  设成 `0` 就是完全跟手。
+- 配置改了不用重启：常驻进程每 400ms 看一次 `config.ini` 的修改时间，改了就地热加载
+  （主题、文字、规则、轮询间隔都换）。设置窗口里拖滑块能立刻在屏幕上看到效果。
 
 ## 数据与日志
 
