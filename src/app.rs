@@ -16,13 +16,36 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_POPUP,
+    GetForegroundWindow, MSG, MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, TranslateMessage,
+    WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW, WS_POPUP,
 };
 
 use crate::config::{AppConfig, FollowMode, SymbolTheme};
 use crate::state::InputState;
 use crate::{caret, ime, log, process, symbol, tray};
+
+/// 动画节拍的默认值（毫秒），可由 `[app] anim_interval_ms` 覆盖。
+/// WM_TIMER 被系统 tick 卡在 15.6ms（约 64Hz），所以节拍改用
+/// MsgWaitForMultipleObjectsEx 的超时来等：配合 timeBeginPeriod(1) 实测能到 6.2ms。
+const ANIM_INTERVAL_MS: u32 = 6;
+
+/// 动画结束后继续用高刷的时长：如果严格按「这一拍有没有动画」来回切，
+/// 拖动时 tween 常常一拍有一拍无，节拍会来回抖，反而更卡。
+const ANIM_COOLDOWN_MS: u64 = 400;
+
+/// Windows 默认的定时器粒度是 15.6ms，等待超时也会被它拖住；只在动画期间把粒度
+/// 抬到 1ms（timeBeginPeriod），停下就还回去 —— 常驻工具不该一直占着高精度定时器。
+fn set_timer_resolution(high: bool) {
+    use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    unsafe {
+        if high {
+            let _ = timeBeginPeriod(1);
+        } else {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
 
 /// TaskbarCreated：资源管理器重启后要重新把图标加回去
 static mut TASKBAR_CREATED: u32 = 0;
@@ -60,6 +83,19 @@ struct Runtime {
     tween: Option<(i32, i32, i32, i32, Instant)>,
     /// 鼠标模式「已经认下的目标点」：指针在它附近抖动时不更新，避免牌子跟着颤
     anchor: Option<(i32, i32)>,
+    /// 上一拍的指针位置：只在指针真的在动时才跳过昂贵的 caret 探测
+    last_cursor: Option<(i32, i32)>,
+    /// 指针「刚动过」保持到什么时候：用时间窗口而不是「这一拍变没变」，
+    /// 因为拖动时总会有几拍卡在两次移动之间，那样还是会漏进去探测
+    pointer_active_until: Option<Instant>,
+    /// 上一次 caret 探测的结果与来源（指针移动期间直接复用，不重问 UIA）
+    probe_cache: Option<(Option<RECT>, &'static str)>,
+    /// 高刷节拍保持到什么时候（冷却窗口，避免节拍反复切换）
+    fast_until: Option<Instant>,
+    /// 动画节拍（毫秒），来自配置
+    anim_ms: u32,
+    /// ime 探测的短缓存：指针移动时不必每 6ms 问一次（状态不会因为移动鼠标而变）
+    ime_cache: Option<(Instant, InputState)>,
     /// 已经画到屏幕上的外观（文字, 底色）：一样就不重排，避免状态抖动引起闪烁
     last_drawn: Option<(String, u32)>,
     /// 上一次读到的配置内容：内容变了才热加载（比 mtime 稳，不会被「往同一个文件里
@@ -67,7 +103,6 @@ struct Runtime {
     cfg_text: Option<String>,
     /// 热加载的检查节流（每 400ms 最多 stat 一次）
     cfg_check: Option<Instant>,
-    /// SetTimer 的当前周期，配置里改了轮询间隔要重设定时器
     poll_ms: u32,
 }
 
@@ -87,6 +122,7 @@ fn idle_ms() -> u32 {
 }
 
 static RT: Mutex<Option<Runtime>> = Mutex::new(None);
+
 
 const ALL_STATES: [InputState; 6] = [
     InputState::Cn,
@@ -140,12 +176,9 @@ fn reload_config(rt: &mut Runtime) {
     rt.anchor = None;
     rt.last_drawn = None;
 
-    let poll = cfg.poll_interval_ms();
-    if poll != rt.poll_ms {
-        rt.poll_ms = poll;
-        let main = HWND(rt.window as *mut core::ffi::c_void);
-        let _ = unsafe { SetTimer(Some(main), 1, poll, None) };
-    }
+    // 轮询间隔变了不用重设定时器：消息循环每一拍都重新问一次节拍
+    rt.poll_ms = cfg.poll_interval_ms();
+    rt.anim_ms = cfg.anim_interval_ms();
     log::info("config", "检测到配置变化，已热加载");
 }
 
@@ -187,6 +220,13 @@ fn tick() {
         rt.anchor = None;
     }
 
+    // 动画（补间 / 淡入淡出 / 交叉淡化）期间用高刷节拍，停下回到配置的轮询间隔。
+    // 用冷却窗口而不是「这一拍有没有动画」：拖动时 tween 常有空拍，来回切换反而更卡。
+    let now_tick = Instant::now();
+    if rt.tween.is_some() || symbol::animating() {
+        rt.fast_until = Some(now_tick + std::time::Duration::from_millis(ANIM_COOLDOWN_MS));
+    }
+
     // 用户静止超过 idle_limit_ms 就收起提示：点开窗口不该冒出来
     if idle_ms() > rt.idle_limit_ms {
         hide(rt);
@@ -209,6 +249,8 @@ fn tick() {
     if rt.last_fg != fg.0 as isize {
         rt.last_fg = fg.0 as isize;
         rt.last_proc = process::name(fg).unwrap_or_default();
+        // 换了前台窗口，上一个窗口的 caret 结论不再适用
+        rt.probe_cache = None;
     }
     let proc_name = rt.last_proc.clone();
     // 黑名单优先；没有黑名单时看旧的白名单；两者都空 = 全部显示
@@ -228,8 +270,42 @@ fn tick() {
 
     // 跟随模式：caret=文本光标，mouse=鼠标右下角，auto=有真光标就跟光标、否则跟鼠标
     let follow = rt.theme.follow;
-    let real_caret = if follow == FollowMode::Mouse { None } else { caret::rect() };
-    let real_source = if follow == FollowMode::Mouse { "none" } else { caret::source() };
+
+    // 指针这一刻是不是在动（GetCursorPos 只有微秒级，随便问）
+    let mut pt = POINT::default();
+    let cursor_now = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    };
+    let now_probe = Instant::now();
+    if cursor_now.is_some() && cursor_now != rt.last_cursor {
+        rt.pointer_active_until = Some(now_probe + std::time::Duration::from_millis(150));
+    }
+    if cursor_now.is_some() {
+        rt.last_cursor = cursor_now;
+    }
+    let pointer_active =
+        rt.pointer_active_until.map(|t| now_probe < t).unwrap_or(false);
+
+    // 指针在动的时候不去问 UIA/IA2 —— 那是一条跨进程链，实测一次 10~30ms（GTI 取不到时
+    // 还要再走 UIA、MSAA、anchor），正好把跟随动画卡住。而「指针移动」本身不会改变文本光标，
+    // 沿用上一次的探测结果就够了；指针停下来再重新问，打字场景不受影响。
+    let need_probe = match follow {
+        FollowMode::Mouse => false,
+        FollowMode::Caret => true,
+        FollowMode::Auto => !pointer_active,
+    };
+    let (real_caret, real_source) = if follow == FollowMode::Mouse {
+        (None, "none")
+    } else if need_probe || rt.probe_cache.is_none() {
+        let r = caret::rect();
+        let src = caret::source();
+        rt.probe_cache = Some((r, src));
+        (r, src)
+    } else {
+        rt.probe_cache.unwrap_or((None, "none"))
+    };
     let use_mouse = match follow {
         FollowMode::Mouse => true,
         FollowMode::Auto => !matches!(real_source, "gti" | "inject" | "uia" | "msaa"),
@@ -259,7 +335,16 @@ fn tick() {
         c
     };
 
-    let state = ime::detect(fg);
+    // 指针在动时，输入法状态不会因为移动而变化：50ms 内复用上次结果，
+    // 免得每 6ms 就 SendMessageTimeout 一次（Chromium 上单次能到 3ms）
+    let state = match rt.ime_cache {
+        Some((at, cached)) if pointer_active && at.elapsed().as_millis() < 50 => cached,
+        _ => {
+            let fresh = ime::detect(fg);
+            rt.ime_cache = Some((Instant::now(), fresh));
+            fresh
+        }
+    };
 
     // 诊断：输入中定期记录 状态+光标，用于分析「中文不跟随」这类问题
     let now = Instant::now();
@@ -432,6 +517,21 @@ fn tick() {
     }
 }
 
+/// 下一拍该等多久（毫秒）：高刷窗口内 6ms，否则配置的轮询间隔
+fn tick_interval_ms() -> u32 {
+    let guard = match RT.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    match guard.as_ref() {
+        Some(rt) if rt.fast_until.map(|t| Instant::now() < t).unwrap_or(false) => {
+            rt.anim_ms.min(rt.poll_ms)
+        }
+        Some(rt) => rt.poll_ms,
+        None => 20,
+    }
+}
+
 /// 处理托盘菜单
 fn handle_menu(hwnd: HWND) {
     let paused = {
@@ -516,10 +616,6 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_TIMER => {
-            tick();
-            LRESULT(0)
-        }
         tray::WM_TRAY => {
             // 经典回调格式：lParam 低位是鼠标消息
             let mouse = (lparam.0 & 0xFFFF) as u32;
@@ -690,6 +786,12 @@ pub fn run(autostarted: bool) -> i32 {
                 last_move: None,
                 tween: None,
                 anchor: None,
+                last_cursor: None,
+                pointer_active_until: None,
+                probe_cache: None,
+                fast_until: None,
+                anim_ms: cfg.anim_interval_ms(),
+                ime_cache: None,
                 last_drawn: None,
                 cfg_text: config_text(),
                 cfg_check: None,
@@ -710,13 +812,39 @@ pub fn run(autostarted: bool) -> i32 {
             if tray_ok { "托盘图标已添加" } else { "托盘图标添加失败" },
         );
 
-        let _ = SetTimer(Some(hwnd), 1, poll_ms, None);
         log::info("app", "常驻进程已就绪");
 
+        // 消息循环自己充当节拍器：WM_TIMER 的粒度被系统 tick 卡在 15.6ms（约 64Hz），
+        // 改用 MsgWaitForMultipleObjectsEx 的超时来等，配合 timeBeginPeriod(1) 实测 6.2ms。
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let mut next_tick = Instant::now();
+        let mut high_res = false;
+        'pump: loop {
+            // 先把队列里已有的消息处理完（含退出），再看要不要跑一拍
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'pump;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let now = Instant::now();
+            if now >= next_tick {
+                tick();
+                let interval = tick_interval_ms();
+                next_tick = Instant::now() + std::time::Duration::from_millis(interval as u64);
+                // 亚 16ms 的节奏需要 1ms 定时器精度；Windows 10 2004 起它只影响本进程
+                let want_high = interval < 16;
+                if want_high != high_res {
+                    high_res = want_high;
+                    set_timer_resolution(want_high);
+                }
+                continue;
+            }
+
+            let remain = next_tick.duration_since(now).as_millis().clamp(1, 1000) as u32;
+            MsgWaitForMultipleObjectsEx(None, remain, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
 
         tray::remove(hwnd);

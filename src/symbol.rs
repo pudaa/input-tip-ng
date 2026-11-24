@@ -40,7 +40,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ULW_ALPHA,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    ULW_ALPHA,
     UpdateLayeredWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WM_CLOSE, WNDCLASSW, WINDOW_EX_STYLE,
 };
@@ -677,6 +678,15 @@ pub fn show(
     Some((x, y, w, h))
 }
 
+/// 是否有动画在跑（淡入淡出 / 交叉淡化）：调用方据此决定要不要临时拉高刷新率
+pub fn animating() -> bool {
+    ANIM.with(|a| a.borrow().is_some())
+}
+
+fn cross_active() -> bool {
+    ANIM.with(|a| matches!(a.borrow().as_ref(), Some(Anim::Cross { .. })))
+}
+
 /// 当前帧尺寸（只移动位置时复用，不重新排版）
 pub fn current_size() -> Option<(i32, i32)> {
     FRAME.with(|f| f.borrow().as_ref().map(|frame| (frame.width, frame.height)))
@@ -715,7 +725,16 @@ pub fn move_to(hwnd: HWND, x: i32, y: i32) -> bool {
         }
     });
     if moved {
-        let _ = flush(hwnd);
+        // 只是挪位置、画面没变（全不透明且没有交叉淡化）：直接挪窗口最省。
+        // UpdateLayeredWindow 每次都要重新上传整张位图，50~165Hz 跑起来很贵；
+        // SetWindowPos 只是让 DWM 把已有表面挪个位置，几乎免费。
+        if !cross_active() && fade_factor() >= 0.999 {
+            unsafe {
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        } else {
+            let _ = flush(hwnd);
+        }
     }
     moved
 }

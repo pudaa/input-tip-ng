@@ -143,6 +143,17 @@ Typora 崩过一次）：
 - 换成别的数值前先记着代价：死区会把落点最多拖后 jitter_px 像素（默认 2px，
   比原来多约 2px 滞后），设 0 就是完全跟手、会跟着抖。
 
+第七轮（23:08 后，老大问「帧率如何、能否更丝滑」）：
+
+- 先量：外部采样数牌子位置变化次数，**只有 ~13 次/秒**（屏是 165Hz）。加临时计时发现
+  `caret::rect()` 每拍平均 10.3ms —— GTI 取不到光标时还要走 UIA/MSAA/anchor 这条跨进程链；
+  `ime::detect` 只有 0.3ms。
+- 三处一起改（见 README「性能与帧率」）：指针活动期间跳过 caret 探测、节拍从 WM_TIMER
+  换成消息循环等待超时（+ timeBeginPeriod(1)）、纯移动改 SetWindowPos。
+- 结果：13 → ~130 次/秒；空闲仍回落到 20ms；拖动时单核 15~20%（DWM 合成占大头）。
+- 坑记一下：`SetTimer` 有 USER_TIMER_MINIMUM=10ms 下限，且 WM_TIMER 被系统 tick 卡在 15.6ms，
+  抬 timeBeginPeriod 对 WM_TIMER 没用、对 MsgWait 超时有用（实测 6.2ms）。
+
 待验证（需要前台应用配合）：
 
 - VSCode / Edge / Typora 聚焦输入时，四级来源里谁能稳定给出光标矩形；

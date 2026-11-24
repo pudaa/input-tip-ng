@@ -18,6 +18,8 @@ use crate::state::InputState;
 const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("app", "language", "zh-CN"),
     ("app", "poll_interval_ms", "20"),
+    // 动画（跟随/淡入淡出/切换）期间的节拍：6ms ≈ 165Hz。调大省电，调小更跟手
+    ("app", "anim_interval_ms", "6"),
     // 静止多久后不再显示提示（只在真正输入时出现）
     ("app", "idle_limit_ms", "1200"),
     ("autostart", "enabled", "true"),
@@ -262,6 +264,15 @@ impl AppConfig {
             .get("app", "idle_limit_ms")
             .and_then(|v| v.parse().ok())
             .unwrap_or(1200)
+    }
+
+    /// 动画期间的节拍（毫秒）：越小越跟手，越大越省电
+    pub fn anim_interval_ms(&self) -> u32 {
+        self.ini
+            .get("app", "anim_interval_ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6)
+            .clamp(4, 50)
     }
 
     pub fn poll_interval_ms(&self) -> u32 {
