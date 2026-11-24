@@ -49,6 +49,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::Foundation::HINSTANCE;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
+use crate::face::{self, Face};
+
 const CLASS_NAME: &str = "InputTipNgSymbolWindow";
 
 /// 文字两侧/上下的内边距（DIP）
@@ -84,7 +86,30 @@ struct TextFormatCache {
     format: IDWriteTextFormat,
 }
 
+/// 呈现用的样式：整主题共用，与「画什么内容」无关
+pub struct Style<'a> {
+    pub fg: u32,
+    /// 字体名（文字模式）
+    pub font: &'a str,
+    /// 字号，单位磅（文字模式）
+    pub size: f32,
+    pub weight: i32,
+    /// 0-100
+    pub opacity: u8,
+    pub corner: f32,
+    /// 图片模式的边长（DIP）
+    pub image_size: f32,
+}
+
+/// 正在播放的图片/GIF：记住整段帧与起点，tick 里按时间换帧
+struct Play {
+    raster: std::rc::Rc<face::Raster>,
+    started: Instant,
+    index: usize,
+}
+
 thread_local! {
+    static PLAY: RefCell<Option<Play>> = const { RefCell::new(None) };
     static CTX: RefCell<Option<Ctx>> = RefCell::new(None);
     /// 最近一帧的预乘 alpha 像素与窗口位置（淡入淡出时重复使用，不重新排版）
     static FRAME: RefCell<Option<Frame>> = RefCell::new(None);
@@ -465,30 +490,101 @@ fn blit(hwnd: HWND, frame: &Frame, factor: f32) -> bool {
 ///
 /// `pos` 是调用方算好的屏幕坐标（鼠标模式用），给了就直接画在那里；
 /// 不给则按光标右缘垂直居中摆放。
-#[allow(clippy::too_many_arguments)]
+/// 透明度：配置是 0-100，这里换成 0-255 的绝对 alpha
+fn opacity255(opacity: u8) -> u8 {
+    if opacity >= 100 { 255 } else { (opacity as u32 * 255 / 100) as u8 }
+}
+
+/// 图片/GIF 的一帧：解码（带缓存）→ 取当前帧 → 按同样的规则摆位置。
+/// 不做圆角、不铺底色 —— 图片自带 alpha，形状由素材决定。
+fn image_frame(
+    path: &str,
+    style: &Style,
+    scale: f32,
+    offset: (i32, i32),
+    caret: &RECT,
+    dpi: u32,
+    pos: Option<(i32, i32)>,
+) -> Option<Frame> {
+    let _ = dpi;
+    let side_px = (style.image_size * scale).round().clamp(8.0, 512.0) as i32;
+    let raster = face::raster(path, side_px)?;
+    let pixels = raster.frames.first()?.clone();
+    let (w, h) = (raster.width, raster.height);
+    let (x, y) = match pos {
+        Some(p) => p,
+        None => {
+            let caret_h = (caret.bottom - caret.top).max(1);
+            (
+                caret.right + (offset.0 as f32 * scale).round() as i32,
+                caret.top + (caret_h - h) / 2,
+            )
+        }
+    };
+    let info = (raster.clone(), w, h);
+    PLAY.with(|p| {
+        *p.borrow_mut() = Some(Play { raster: info.0, started: Instant::now(), index: 0 })
+    });
+    Some(Frame { pixels, width: w, height: h, x, y, opacity: opacity255(style.opacity) })
+}
+
+/// 动图到点换帧：只换像素，不重新排版
+fn advance_frame() -> Option<Vec<u8>> {
+    PLAY.with(|p| {
+        let mut slot = p.borrow_mut();
+        let play = slot.as_mut()?;
+        if !play.raster.animated() {
+            return None;
+        }
+        let index = face::frame_at(&play.raster, play.started);
+        if index == play.index {
+            return None;
+        }
+        play.index = index;
+        Some(play.raster.frames[index].clone())
+    })
+}
+
+/// 显示提示牌。`face` 决定画什么（文字或图片/GIF），`style` 决定怎么画。
+///
+/// `pos` 是调用方算好的屏幕坐标（鼠标模式用），给了就直接画在那里；
+/// 不给则按光标右缘垂直居中摆放。
 pub fn show(
     hwnd: HWND,
-    text: &str,
-    bg: u32,
-    fg: u32,
-    font_name: &str,
-    size: f32,
-    weight: i32,
-    opacity: u8,
+    face: &Face,
+    style: &Style,
     offset: (i32, i32),
-    corner: f32,
     caret: &RECT,
     dpi: u32,
     pos: Option<(i32, i32)>,
 ) -> Option<(i32, i32, i32, i32)> {
-    if hwnd.0.is_null() || text.is_empty() {
+    if hwnd.0.is_null() {
         return None;
     }
     let scale = dpi as f32 / 96.0;
     // 配置里的字号按「磅」理解：1 磅 = 4/3 像素（96 DPI），与 AHK 的 SetFont s11 对齐
-    let size_dip = (size * 4.0 / 3.0).clamp(6.0, 200.0);
+    let size_dip = (style.size * 4.0 / 3.0).clamp(6.0, 200.0);
+    // 换内容就停掉上一段动图（图片分支会重新登记）
+    PLAY.with(|p| *p.borrow_mut() = None);
 
-    let rendered = with_ctx(|ctx| -> Option<Frame> {
+    // 文字与图片只在「取像素」这一步分叉，后面的淡入淡出/交叉淡化/定位完全共用
+    let (text, bg) = match face {
+        Face::Text { text, bg } => (*text, *bg),
+        Face::Image { .. } => ("", 0),
+    };
+    let fg = style.fg;
+    let font_name = style.font;
+    let weight = style.weight;
+    let opacity = style.opacity;
+    let corner = style.corner;
+
+    let rendered: Option<Frame> = match face {
+        Face::Image { path } => image_frame(path, style, scale, offset, caret, dpi, pos),
+        Face::Text { .. } => {
+            if text.is_empty() {
+                return None;
+            }
+            with_ctx(|ctx| -> Option<Frame> {
         let format = text_format(ctx, font_name, size_dip, weight)?;
         unsafe {
             let body = text16(text);
@@ -643,10 +739,13 @@ pub fn show(
             // 淡入淡出时再乘动画系数（之前直接按百分比当 alpha 用，导致整块半透明、像蒙了层玻璃）
             let opacity_255 = if opacity >= 100 { 255 } else { (opacity as u32 * 255 / 100) as u8 };
             Some(Frame { pixels, width: w_px, height: h_px, x, y, opacity: opacity_255 })
+            }
+            })
+            .flatten()
         }
-    });
+    };
 
-    let frame = rendered.flatten()?;
+    let frame = rendered?;
     let (x, y, w, h) = (frame.x, frame.y, frame.width, frame.height);
 
     // 换内容之前先看现在屏幕上是什么：已经显示着（且不是正在收起）就走交叉淡化，
@@ -741,6 +840,17 @@ pub fn move_to(hwnd: HWND, x: i32, y: i32) -> bool {
 
 /// 每帧推进动画：返回是否需要继续调用
 pub fn tick_animation(hwnd: HWND) -> bool {
+    // 图片/GIF 换帧优先：换完这一帧直接上屏，不必再走淡入淡出
+    if let Some(pixels) = advance_frame() {
+        FRAME.with(|f| {
+            if let Some(frame) = f.borrow_mut().as_mut() {
+                frame.pixels = pixels;
+            }
+        });
+        let _ = flush(hwnd);
+        return true;
+    }
+
     // 先算这一拍是否跑完，再决定是继续贴帧还是收尾
     enum Phase {
         Idle,
@@ -778,6 +888,7 @@ pub fn tick_animation(hwnd: HWND) -> bool {
                     let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(hwnd, SW_HIDE);
                 }
                 FRAME.with(|f| *f.borrow_mut() = None);
+                PLAY.with(|p| *p.borrow_mut() = None);
             } else {
                 // 交叉淡化定格在新帧，淡入落到全不透明
                 let _ = flush(hwnd);

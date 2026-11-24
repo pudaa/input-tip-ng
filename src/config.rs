@@ -45,6 +45,16 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("symbol", "switch_ms", "90"),
     ("symbol", "corner", "7"),
     ("symbol", "fg", "0xFFFFFF"),
+    // 内容来源：text = 文字牌（现状）；image = 用图片/GIF 资源，路径见 image.<状态>
+    ("symbol", "skin", "text"),
+    ("symbol", "image.CN", ""),
+    ("symbol", "image.EN", ""),
+    ("symbol", "image.CAPS", ""),
+    ("symbol", "image.US", ""),
+    ("symbol", "image.JP", ""),
+    ("symbol", "image.KR", ""),
+    // 图片模式的边长（DIP）：长边贴住这个尺寸，等比缩放
+    ("symbol", "image_size", "24"),
     ("symbol", "text.CN", "漢"),
     ("symbol", "text.EN", "En"),
     ("symbol", "text.CAPS", "Ca"),
@@ -201,6 +211,16 @@ pub struct SymbolTheme {
     pub fg: u32,
     /// 状态切换的过渡时长（毫秒），0 = 立即切换
     pub switch_ms: u32,
+    /// 图片模式的边长（DIP）
+    pub image_size: f32,
+}
+
+/// 一个状态要显示的内容。文字与图片走同一套呈现管线（淡入淡出/交叉淡化/定位），
+/// 只在「取像素」这一步分叉 —— 以后要加别的素材类型，往这里加一个变体即可。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Look {
+    Text { text: String, bg: u32 },
+    Image { path: String },
 }
 
 #[derive(Debug, Clone)]
@@ -319,6 +339,7 @@ impl AppConfig {
             hide_delay_ms: num("hide_delay_ms", 500.0).max(0.0) as u64,
             corner: num("corner", 6.0).max(0.0),
             switch_ms: num("switch_ms", 90.0).clamp(0.0, 600.0) as u32,
+            image_size: num("image_size", 24.0).clamp(8.0, 256.0),
             fg: self
                 .ini
                 .get("symbol", "fg")
@@ -332,6 +353,27 @@ impl AppConfig {
             .get("symbol", &format!("text.{}", state.key()))
             .unwrap_or(state.key())
             .to_string()
+    }
+
+    /// 某个状态该画什么：`[symbol] skin=image` 且配了对应图片就用图片，
+    /// 否则（没配、解码失败前的兜底）还是文字
+    pub fn symbol_look(&self, state: InputState) -> Look {
+        let skin = self
+            .ini
+            .get("symbol", "skin")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "text".to_string());
+        if skin == "image" {
+            let path = self
+                .ini
+                .get("symbol", &format!("image.{}", state.key()))
+                .map(|v| v.trim().to_string())
+                .unwrap_or_default();
+            if !path.is_empty() {
+                return Look::Image { path };
+            }
+        }
+        Look::Text { text: self.symbol_text(state), bg: self.symbol_bg(state) }
     }
 
     pub fn symbol_bg(&self, state: InputState) -> u32 {

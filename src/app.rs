@@ -21,7 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_DESTROY, WM_QUIT, WNDCLASSW, WS_POPUP,
 };
 
-use crate::config::{AppConfig, FollowMode, SymbolTheme};
+use crate::config::{AppConfig, FollowMode, Look, SymbolTheme};
+use crate::face::Face;
 use crate::state::InputState;
 use crate::{caret, ime, log, process, symbol, tray};
 
@@ -56,8 +57,8 @@ struct Runtime {
     window: isize,
     symbol: isize,
     theme: SymbolTheme,
-    /// 每状态一份：(状态, 文字, 底色)
-    styles: Vec<(InputState, String, u32)>,
+    /// 每状态一份：状态 → 要画的内容（文字或图片）
+    styles: Vec<(InputState, Look)>,
     hide_rules: Vec<String>,
     show_rules: Vec<String>,
     paused: bool,
@@ -96,8 +97,8 @@ struct Runtime {
     anim_ms: u32,
     /// ime 探测的短缓存：指针移动时不必每 6ms 问一次（状态不会因为移动鼠标而变）
     ime_cache: Option<(Instant, InputState)>,
-    /// 已经画到屏幕上的外观（文字, 底色）：一样就不重排，避免状态抖动引起闪烁
-    last_drawn: Option<(String, u32)>,
+    /// 已经画到屏幕上的内容：一样就不重排，避免状态抖动引起闪烁
+    last_drawn: Option<Look>,
     /// 上一次读到的配置内容：内容变了才热加载（比 mtime 稳，不会被「往同一个文件里
     /// 写同样内容」这种自激操作带进死循环）
     cfg_text: Option<String>,
@@ -163,10 +164,9 @@ fn reload_config(rt: &mut Runtime) {
     let cfg = AppConfig::load_quiet();
     rt.theme = cfg.symbol_theme();
     symbol::set_switch_ms(rt.theme.switch_ms);
-    rt.styles = ALL_STATES
-        .iter()
-        .map(|s| (*s, cfg.symbol_text(*s), cfg.symbol_bg(*s)))
-        .collect();
+    rt.styles = ALL_STATES.iter().map(|s| (*s, cfg.symbol_look(*s))).collect();
+    // 图片可能被换掉了：清掉解码缓存
+    crate::face::clear_cache();
     rt.hide_rules = cfg.rules_hide();
     rt.show_rules = cfg.rules_show();
     rt.idle_limit_ms = cfg.idle_limit_ms();
@@ -408,17 +408,16 @@ fn tick() {
         } else {
             rt.last_state.unwrap_or(state)
         };
-        let (text, bg) = rt
+        let look = rt
             .styles
             .iter()
-            .find(|(s, _, _)| *s == draw_state)
-            .map(|(_, t, b)| (t.clone(), *b))
-            .unwrap_or_else(|| (draw_state.key().to_string(), 0x808080));
+            .find(|(s, _)| *s == draw_state)
+            .map(|(_, l)| l.clone())
+            .unwrap_or(Look::Text { text: draw_state.key().to_string(), bg: 0x808080 });
 
         // 外观没变（状态抖了一下，或者只是光标挪了位置）就不重排 —— 重排意味着重播动画，
         // 而屏幕上本来就是这个样子，白闪一下纯属浪费
-        let same_look =
-            rt.last_drawn.as_ref().map(|(t, b)| *t == text && *b == bg).unwrap_or(false);
+        let same_look = rt.last_drawn.as_ref() == Some(&look);
         let need_paint = !same_look || rt.last_show.is_none() || symbol::current_size().is_none();
 
         let dpi_raw = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(fg) };
@@ -451,17 +450,24 @@ fn tick() {
         if need_paint {
             // 一次画到位：之前是「先按光标逻辑画在一处，再立刻 move_to 到鼠标右下角」，
             // 那次重贴是全不透明的，正好盖掉淡入的中间帧 —— 这是慢速拖动闪烁的另一半原因。
+            let face = match &look {
+                Look::Text { text, bg } => Face::Text { text, bg: *bg },
+                Look::Image { path } => Face::Image { path },
+            };
+            let style = symbol::Style {
+                fg: rt.theme.fg,
+                font: &rt.theme.font,
+                size: rt.theme.size,
+                weight: rt.theme.weight,
+                opacity: rt.theme.opacity,
+                corner: rt.theme.corner,
+                image_size: rt.theme.image_size,
+            };
             let shown = symbol::show(
                 hwnd_of(rt),
-                &text,
-                bg,
-                rt.theme.fg,
-                &rt.theme.font,
-                rt.theme.size,
-                rt.theme.weight,
-                rt.theme.opacity,
+                &face,
+                &style,
                 (rt.theme.offset_x, rt.theme.offset_y),
-                rt.theme.corner,
                 &caret_rect,
                 dpi,
                 target,
@@ -478,7 +484,7 @@ fn tick() {
                     ),
                 );
             }
-            rt.last_drawn = Some((text, bg));
+            rt.last_drawn = Some(look);
 
             // 托盘提示跟着状态走，只有状态变化时才调用 Shell_NotifyIcon
             if rt.last_tip_state != draw_state.key() {
@@ -652,10 +658,8 @@ pub fn run(autostarted: bool) -> i32 {
     let cfg = AppConfig::load();
     let theme = cfg.symbol_theme();
     symbol::set_switch_ms(theme.switch_ms);
-    let styles: Vec<(InputState, String, u32)> = ALL_STATES
-        .iter()
-        .map(|s| (*s, cfg.symbol_text(*s), cfg.symbol_bg(*s)))
-        .collect();
+    let styles: Vec<(InputState, Look)> =
+        ALL_STATES.iter().map(|s| (*s, cfg.symbol_look(*s))).collect();
     let hide_rules = cfg.rules_hide();
     let show_rules = cfg.rules_show();
     let poll_ms = cfg.poll_interval_ms();

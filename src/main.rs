@@ -13,6 +13,7 @@ mod app;
 mod autostart;
 mod caret;
 mod config;
+mod face;
 mod icon;
 mod ime;
 mod inject;
@@ -44,6 +45,7 @@ input-tip-ng —— InputTip 的 Rust 重写版
   input-tip-ng --probe               打印前台窗口的进程/状态/caret 探测详情（排障用）
   input-tip-ng --migrate <旧 config.ini>  从旧版配置迁移文字牌、白名单与运行参数
   input-tip-ng --gen-icon <输出 ico>  生成多尺寸应用图标（16~256）
+  input-tip-ng --face-test <图片路径>  检查图片/GIF 能否解码，打印尺寸与每帧时长
   input-tip-ng --diag               打印当前前台窗口的光标探测全链路诊断
   input-tip-ng --ia2-test <HWND>    对指定窗口做 IAccessible2 光标探测（不要求它在最前）
   input-tip-ng --inject-test <pid>    对指定进程验证注入式光标读取链路
@@ -83,6 +85,7 @@ fn main() -> ExitCode {
         "--probe" => with_com(cmd_probe),
         "--migrate" => cmd_migrate(args.get(1).map(String::as_str)),
         "--gen-icon" => cmd_gen_icon(args.get(1).map(String::as_str)),
+        "--face-test" => cmd_face_test(args.get(1).map(String::as_str)),
         "--diag" => with_com(cmd_diag),
         "--ia2-test" => with_com(cmd_ia2_test),
         "--inject-test" => with_com(cmd_inject_test),
@@ -231,14 +234,26 @@ fn cmd_preview(state_key: &str) -> ExitCode {
     let cfg = config::AppConfig::load();
     let theme = cfg.symbol_theme();
     symbol::set_switch_ms(theme.switch_ms);
-    let mut shots: Vec<(String, u32, &'static str)> = Vec::new();
+    let mut shots: Vec<(config::Look, &'static str)> = Vec::new();
     for key in state_key.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let state = state::InputState::from_key(key).unwrap_or(state::InputState::Cn);
-        shots.push((cfg.symbol_text(state), cfg.symbol_bg(state), state.key()));
+        shots.push((cfg.symbol_look(state), state.key()));
     }
     if shots.is_empty() {
-        shots.push(("En".to_string(), 0x87CEFA, "EN"));
+        shots.push((
+            config::Look::Text { text: "En".to_string(), bg: 0x87CEFA },
+            "EN",
+        ));
     }
+    let style = symbol::Style {
+        fg: theme.fg,
+        font: &theme.font,
+        size: theme.size,
+        weight: theme.weight,
+        opacity: theme.opacity,
+        corner: theme.corner,
+        image_size: theme.image_size,
+    };
 
     let hwnd = symbol::create();
     if hwnd.0.is_null() {
@@ -261,18 +276,16 @@ fn cmd_preview(state_key: &str) -> ExitCode {
     let rect_path = std::env::var("ITNG_PREVIEW_RECT").ok();
     let mut shown_at = std::time::Instant::now();
     let mut next = 1usize;
-    let mut show_one = |shot: &(String, u32, &'static str), path: Option<&String>| {
+    let mut show_one = |shot: &(config::Look, &'static str), path: Option<&String>| {
+        let face = match &shot.0 {
+            config::Look::Text { text, bg } => face::Face::Text { text, bg: *bg },
+            config::Look::Image { path } => face::Face::Image { path },
+        };
         let rect = symbol::show(
             hwnd,
-            &shot.0,
-            shot.1,
-            theme.fg,
-            &theme.font,
-            theme.size,
-            theme.weight,
-            theme.opacity,
+            &face,
+            &style,
             (theme.offset_x, theme.offset_y),
-            theme.corner,
             &caret,
             dpi,
             None,
@@ -299,13 +312,18 @@ fn cmd_preview(state_key: &str) -> ExitCode {
                 let shot = &shots[next % shots.len()];
                 next += 1;
                 show_one(shot, rect_path.as_ref());
-                println!("预览切换 → {}", shot.2);
+                println!("预览切换 → {}", shot.1);
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
-    for (text, bg, key) in &shots {
-        println!("预览结束（状态 {key}，文字 {text}，底色 0x{bg:06X}）");
+    for (look, key) in &shots {
+        match look {
+            config::Look::Text { text, bg } => {
+                println!("预览结束（状态 {key}，文字 {text}，底色 0x{bg:06X}）")
+            }
+            config::Look::Image { path } => println!("预览结束（状态 {key}，图片 {path}）"),
+        }
     }
     ExitCode::SUCCESS
 }
@@ -341,6 +359,21 @@ fn cmd_ia2_test() -> ExitCode {
         }
     };
     println!("{}", caret::ia2_probe_at(windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void)));
+    ExitCode::SUCCESS
+}
+
+fn cmd_face_test(path: Option<&str>) -> ExitCode {
+    let Some(path) = path else {
+        eprintln!("用法: input-tip-ng --face-test <图片路径>");
+        return ExitCode::from(2);
+    };
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    println!("{}", face::diag(path, 32));
     ExitCode::SUCCESS
 }
 

@@ -154,6 +154,18 @@ Typora 崩过一次）：
 - 坑记一下：`SetTimer` 有 USER_TIMER_MINIMUM=10ms 下限，且 WM_TIMER 被系统 tick 卡在 15.6ms，
   抬 timeBeginPeriod 对 WM_TIMER 没用、对 MsgWait 超时有用（实测 6.2ms）。
 
+第八轮（23:38 后，老大问「以后想换图片/GIF 有没有预留接口」）：
+
+- 原来没有：文字排版写死在 `symbol::show()` 里。这轮把内容与呈现拆开：
+  `face::Face`（Text / Image）只负责产出预乘 BGRA 像素，`symbol::show` 只做动画与定位。
+- 图片解码走 WIC（`Win32_Graphics_Imaging`），PNG/JPG/ICO/GIF 都能读，保持零第三方依赖；
+  按「路径 + mtime + 目标边长」缓存，GIF 时长读 `/grctlext/Delay`。
+- 配置：`[symbol] skin=text|image`、`image.<状态>`、`image_size`；某个状态没配图就退回文字。
+- symbol 里新增 `Play`：记录当前动图的帧表与起点，`tick_animation` 按时间换像素（不重排版）。
+- 验证：PNG 四象限定向图案确认不翻转、alpha 正确（30px 边长）；3 帧 GIF 实测按 120ms 循环；
+  `--face-test` 能打印尺寸/帧数/每帧时长。踩坑：`--preview` 是独立进程，必须先 CoInitializeEx
+  才能用 WIC（否则 CoCreateInstance 直接失败、show 返回 None）。
+
 待验证（需要前台应用配合）：
 
 - VSCode / Edge / Typora 聚焦输入时，四级来源里谁能稳定给出光标矩形；
