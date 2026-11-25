@@ -83,6 +83,12 @@ pub fn current_exe() -> PathBuf {
     PathBuf::from(s)
 }
 
+/// 是否是从 cargo 的构建目录直接运行的（测试用）
+pub fn is_dev_path(exe: &Path) -> bool {
+    let t = exe.display().to_string().to_lowercase();
+    t.contains("\\target\\debug\\") || t.contains("\\target\\release\\")
+}
+
 fn exe_dir(exe: &Path) -> String {
     exe.parent().map(|p| p.display().to_string()).unwrap_or_default()
 }
@@ -349,6 +355,23 @@ pub fn remove_run() -> bool {
     st == ERROR_SUCCESS
 }
 
+/// 按已注册的任务立刻启动一次。用来验证「任务装好了但没跑起来」这类问题：
+/// 它走的路径与登录触发完全一致（同样的 exe、同样的 --autostart 参数）。
+pub fn run_task_now() -> Result<(), String> {
+    unsafe {
+        let service = connect()?;
+        let root = service
+            .GetFolder(&BSTR::from("\\"))
+            .map_err(|e| format!("打开任务根目录失败: {e}"))?;
+        let task = root
+            .GetTask(&BSTR::from(TASK_NAME))
+            .map_err(|e| format!("计划任务不存在: {e}"))?;
+        task.Run(&VARIANT::default())
+            .map_err(|e| format!("启动计划任务失败: {e}"))?;
+        Ok(())
+    }
+}
+
 pub fn remove_task() -> bool {
     unsafe {
         let Ok(service) = connect() else { return false };
@@ -407,6 +430,10 @@ pub struct Status {
     pub healthy: bool,
     pub task: TaskCheck,
     pub run_value: Option<String>,
+    /// exe 在 cargo 构建目录里（默认不登记自启）
+    pub dev_path: bool,
+    /// 开发路径是否已被显式放行
+    pub dev_allowed: bool,
 }
 
 impl Status {
@@ -432,6 +459,9 @@ impl Status {
             Some(v) => s.push_str(&format!("HKCU Run: {v}\n")),
             None => s.push_str("HKCU Run: 无\n"),
         }
+        if self.dev_path && !self.dev_allowed {
+            s.push_str("提示: exe 在 cargo 构建目录，开发路径默认不登记自启（[autostart] allow_dev_path）\n");
+        }
         s.push_str(&format!("综合健康: {}", if self.healthy { "是" } else { "否" }));
         s
     }
@@ -453,7 +483,9 @@ pub fn status(cfg: &AppConfig) -> Status {
             .unwrap_or(false),
     };
 
-    Status { exe, method, enabled, healthy, task, run_value }
+    let dev_path = is_dev_path(&exe);
+    let dev_allowed = cfg.autostart_allow_dev_path();
+    Status { exe, method, enabled, healthy, task, run_value, dev_path, dev_allowed }
 }
 
 /// 自检 + 自愈。返回是否健康；任何修复都会写日志。
@@ -481,10 +513,15 @@ pub fn verify_and_repair(cfg: &mut AppConfig) -> bool {
         }
     }
 
-    // 开发构建（target\debug|release）不登记自启：避免测试时把临时路径写进登录项
-    let exe_text = st.exe.display().to_string().to_lowercase();
-    if exe_text.contains("\\target\\debug\\") || exe_text.contains("\\target\\release\\") {
-        log::info("autostart", "开发构建，跳过自启登记");
+    // 开发构建（target\debug|release）默认不登记自启：避免测试时把临时路径写进登录项。
+    // 但要拿开发构建当日常用时（老大就是 target\release 直接跑），
+    // 把 [autostart] allow_dev_path 设成 true 就放行，否则设置页会一直「显示开启、实际没装」。
+    if st.dev_path && !cfg.autostart_allow_dev_path() {
+        log::warn(
+            "autostart",
+            "检测到开发构建路径（target 目录），按默认策略跳过自启登记；\
+             如需启用请把 [autostart] allow_dev_path 设为 true",
+        );
         return st.healthy;
     }
 

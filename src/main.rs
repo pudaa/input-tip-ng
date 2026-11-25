@@ -41,6 +41,7 @@ input-tip-ng —— InputTip 的 Rust 重写版
   input-tip-ng --install-autostart   注册开机自启（首选计划任务，失败回退 Run 键）
   input-tip-ng --uninstall-autostart 移除全部自启项
   input-tip-ng --check-autostart     检查自启状态并自愈（退出码 0 表示健康）
+  input-tip-ng --autostart-run       按已注册的任务立刻启动一次（验证自启真的能拉起程序）
   input-tip-ng --exit                通知正在运行的实例退出
   input-tip-ng --probe               打印前台窗口的进程/状态/caret 探测详情（排障用）
   input-tip-ng --migrate <旧 config.ini>  从旧版配置迁移文字牌、白名单与运行参数
@@ -81,6 +82,7 @@ fn main() -> ExitCode {
         "--install-autostart" => with_com(cmd_install),
         "--uninstall-autostart" => with_com(cmd_uninstall),
         "--check-autostart" => with_com(cmd_check),
+        "--autostart-run" => with_com(cmd_autostart_run),
         "--exit" => cmd_exit(),
         "--probe" => with_com(cmd_probe),
         "--migrate" => cmd_migrate(args.get(1).map(String::as_str)),
@@ -174,6 +176,10 @@ fn cmd_install() -> ExitCode {
     match autostart::install(&exe, delay) {
         Ok(method) => {
             cfg.set_autostart(true, method.as_str());
+            // 显式安装就是用户授权：开发路径也记下放行，之后自检自愈才会认这个路径
+            if autostart::is_dev_path(&exe) {
+                cfg.ini.set("autostart", "allow_dev_path", "true");
+            }
             let _ = cfg.save();
             let how = match method {
                 autostart::Method::Task => "计划任务（当前用户登录时触发，无需管理员）",
@@ -208,6 +214,20 @@ fn cmd_uninstall() -> ExitCode {
     println!("已移除开机自启（计划任务与 Run 键均已清理）");
     log::info("autostart", "已按用户请求移除自启");
     ExitCode::SUCCESS
+}
+
+fn cmd_autostart_run() -> ExitCode {
+    match autostart::run_task_now() {
+        Ok(()) => {
+            println!("已按计划任务启动（走的和登录触发同一套 exe 与参数）");
+            println!("若托盘图标没出现，先确认没有别的实例在跑，再看日志里的启动记录");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("启动失败: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn cmd_check() -> ExitCode {

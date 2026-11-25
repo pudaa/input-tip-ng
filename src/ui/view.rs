@@ -35,6 +35,8 @@ const MUTED: u32 = 0x6B7280;
 const ACCENT: u32 = 0x3B82F6;
 const TRACK_COLOR: u32 = 0xE3E6EA;
 const SELECTED: u32 = 0xEAF1FE;
+const OK: u32 = 0x15803D;
+const WARN: u32 = 0xB45309;
 const PREVIEW_BG: u32 = 0x87CEFA;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -172,6 +174,42 @@ fn layout(page: usize, w_dip: f32) -> Vec<Item> {
     items
 }
 
+/// 真正去登记/清理自启，而不是只翻配置里的开关。
+/// 显式点击算用户授权：即使是开发路径也照装，并顺手把 allow_dev_path 记下来，
+/// 这样之后的自检自愈也认这个路径。
+fn toggle_autostart(state: &mut crate::ui::State) {
+    let want = !state.cfg.autostart_enabled();
+    let exe = crate::autostart::current_exe();
+    state.note = None;
+
+    let result = if want {
+        crate::autostart::install(&exe, state.cfg.autostart_delay_secs()).map(|method| {
+            state.cfg.set_autostart(true, method.as_str());
+            if crate::autostart::is_dev_path(&exe) {
+                state.cfg.ini.set("autostart", "allow_dev_path", "true");
+            }
+        })
+    } else {
+        crate::autostart::uninstall();
+        let method = state.cfg.autostart_method().to_string();
+        state.cfg.set_autostart(false, &method);
+        Ok(())
+    };
+
+    if let Err(e) = result {
+        state.note = Some(format!("自启设置失败: {e}"));
+        crate::log::error("autostart", &format!("设置页设置自启失败: {e}"));
+    } else {
+        let _ = state.cfg.save();
+        crate::log::info(
+            "autostart",
+            if want { "设置页已开启自启" } else { "设置页已关闭自启" },
+        );
+    }
+    // 不管成没成，都按真实状态重查一次
+    state.autostart = Some(crate::autostart::status(&state.cfg));
+}
+
 pub fn invalidate(hwnd: HWND, state: &crate::ui::State) -> Result<(), ()> {
     let (w, h) = crate::ui::client_size(hwnd);
     let scale = crate::ui::dpi_of(hwnd) as f32 / 96.0;
@@ -269,6 +307,15 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
                     let knob = th - 6.0;
                     let kx = if value { x + tw - knob - 3.0 } else { x + 3.0 };
                     fill_circle(&rt, kx + knob / 2.0, y + th / 2.0, knob / 2.0, CARD);
+
+                    // 自启开关：配置说「开」不等于真的装了，这里显示实际状态
+                    if item.section == "autostart" {
+                        let (text, col) = autostart_line(state);
+                        draw_text(&dw, &rt, &text, r.left, r.top + 26.0, 12.0, col);
+                        if let Some(note) = &state.note {
+                            draw_text(&dw, &rt, note, r.left, r.top + 44.0, 12.0, WARN);
+                        }
+                    }
                 }
                 Kind::Slider { min, max } => {
                     let value = num(&state.cfg, item.section, item.key, min).clamp(min, max);
@@ -366,11 +413,14 @@ pub fn on_mouse(
                     return true;
                 }
                 Kind::Toggle => {
-                    let current = if item.section == "autostart" {
-                        state.cfg.autostart_enabled()
-                    } else {
-                        flag(&state.cfg, item.section, item.key)
-                    };
+                    if item.section == "autostart" {
+                        toggle_autostart(state);
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                        return true;
+                    }
+                    let current = flag(&state.cfg, item.section, item.key);
                     set_flag(&mut state.cfg, item.section, item.key, !current);
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -385,6 +435,24 @@ pub fn on_mouse(
         }
     }
     false
+}
+
+/// 自启开关下面那行：真实生效情况（配置写 true 但没登记时必须让用户看见）
+fn autostart_line(state: &crate::ui::State) -> (String, u32) {
+    let Some(st) = &state.autostart else {
+        return ("状态未知".to_string(), MUTED);
+    };
+    if !st.enabled {
+        return ("已关闭".to_string(), MUTED);
+    }
+    if st.healthy {
+        let how = if st.method == crate::autostart::Method::Task { "计划任务" } else { "Run 键" };
+        return (format!("已生效（{how}）"), OK);
+    }
+    if st.dev_path {
+        return ("未生效：开发路径未登记自启（[autostart] allow_dev_path）".to_string(), WARN);
+    }
+    (format!("未生效：{}", st.task.detail), WARN)
 }
 
 fn rect_f(r: &RECT) -> D2D_RECT_F {

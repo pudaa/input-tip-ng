@@ -166,6 +166,21 @@ Typora 崩过一次）：
   `--face-test` 能打印尺寸/帧数/每帧时长。踩坑：`--preview` 是独立进程，必须先 CoInitializeEx
   才能用 WIC（否则 CoCreateInstance 直接失败、show 返回 None）。
 
+第九轮（11-25 早上，老大反馈「开机没自启，但设置页显示开启」）：
+
+- 复现：`--check-autostart` → 计划任务不存在、Run 键无、综合健康=否，日志里只有一句
+  「开发构建，跳过自启登记」。
+- 根因：exe 在 `target\release` 下命中 `verify_and_repair` 的开发构建保护，直接跳过登记；
+  而设置页的开关只读 `[autostart] enabled` 这个配置值，从不看真实任务 —— 于是「配置说开、实际没装」。
+- 修法：
+  1. 新增 `[autostart] allow_dev_path`（默认 false）：要拿开发构建当日常用就放行；
+     显式安装（`--install-autostart` 或设置页点开关）会自动把它写成 true，之后自愈也认这个路径。
+  2. 设置页开关改成真去装/卸，开关下面显示真实状态（已生效 / 未生效:原因 / 已关闭），
+     失败时的错误也画在下面。
+  3. 新增 `--autostart-run`：按已注册任务立刻启动一次，用来验证「任务能不能真拉起程序」。
+- 验证：安装后 `--check-autostart` 全项匹配；`--autostart-run` 拉起的进程日志写着「启动（自启）」；
+  设置页在「配置开启但任务不存在」时显示橙色「未生效：开发路径未登记自启」。
+
 待验证（需要前台应用配合）：
 
 - VSCode / Edge / Typora 聚焦输入时，四级来源里谁能稳定给出光标矩形；

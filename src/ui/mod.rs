@@ -26,6 +26,10 @@ pub(crate) struct State {
     pub(crate) cfg: crate::config::AppConfig,
     pub(crate) dragging: Option<usize>,
     pub(crate) dpi: u32,
+    /// 自启的真实状态（计划任务/注册表），不能只看配置里那个布尔值
+    pub(crate) autostart: Option<crate::autostart::Status>,
+    /// 上一次操作的结果提示（装/卸载失败时显示）
+    pub(crate) note: Option<String>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -117,12 +121,10 @@ pub fn run() -> i32 {
             4,
         );
 
-        let state = Box::new(State {
-            page: 0,
-            cfg: crate::config::AppConfig::load(),
-            dragging: None,
-            dpi: 96,
-        });
+        let cfg = crate::config::AppConfig::load();
+        // 开窗时查一次真实自启状态：配置写 true 但任务没装的情况必须让用户看见
+        let autostart = Some(crate::autostart::status(&cfg));
+        let state = Box::new(State { page: 0, cfg, dragging: None, dpi: 96, autostart, note: None });
         let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOW);

@@ -25,6 +25,9 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("autostart", "enabled", "true"),
     ("autostart", "method", "task"),
     ("autostart", "delay_secs", "20"),
+    // 开发构建（target\debug|release 下的 exe）默认不登记自启，避免测试时污染登录项；
+    // 真要拿开发构建当日常用，把它设成 true
+    ("autostart", "allow_dev_path", "false"),
     ("symbol", "enabled", "true"),
     ("symbol", "font", "霞鹜文楷等宽"),
     ("symbol", "size", "11"),
@@ -268,6 +271,14 @@ impl AppConfig {
 
     pub fn autostart_method(&self) -> &str {
         self.ini.get("autostart", "method").unwrap_or("task")
+    }
+
+    /// 是否允许用开发构建（target 目录下）登记自启
+    pub fn autostart_allow_dev_path(&self) -> bool {
+        self.ini
+            .get("autostart", "allow_dev_path")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false)
     }
 
     pub fn autostart_delay_secs(&self) -> u32 {
