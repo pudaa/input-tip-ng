@@ -61,7 +61,6 @@ struct Runtime {
     styles: Vec<(InputState, Look)>,
     hide_rules: Vec<String>,
     show_rules: Vec<String>,
-    paused: bool,
     /// 上一次的前台窗口与进程名缓存：进程名只在窗口切换时查一次（每拍都 OpenProcess 太浪费）
     last_fg: isize,
     last_proc: String,
@@ -124,6 +123,47 @@ fn idle_ms() -> u32 {
 
 static RT: Mutex<Option<Runtime>> = Mutex::new(None);
 
+/// 是否暂停。用原子量而不是放在 Runtime 里：托盘菜单是在消息派发中被调用的，
+/// 而派发可能发生在 tick 持有 RT 锁的时候（Shell_NotifyIcon、UIA 这些跨进程调用会泵消息），
+/// 那时再去 RT.lock() 就是同一线程二次加锁 —— 永久卡死，0 CPU，且整个程序再无响应。
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// tick 的心跳计数：看门狗靠它判断 UI 线程还在不在推进
+static HEARTBEAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 正在弹托盘菜单：菜单本身是模态的，会正常阻塞消息循环，看门狗此时不该报警
+static IN_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 心跳看门狗：UI 线程一旦被卡住（死锁、跨进程调用阻塞），
+/// 从外面看就是「托盘点不动、牌子不动」，日志里却什么都没有。
+/// 这里每 3 秒看一次心跳，停了就记一条，恢复再记一条 —— 下次出问题能直接看日志定位。
+fn spawn_watchdog() {
+    std::thread::spawn(|| {
+        use std::sync::atomic::Ordering;
+        let mut last = HEARTBEAT.load(Ordering::Relaxed);
+        let mut warned = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let now = HEARTBEAT.load(Ordering::Relaxed);
+            if now != last {
+                last = now;
+                if warned {
+                    warned = false;
+                    log::info("app", "UI 线程已恢复");
+                }
+                continue;
+            }
+            // 心跳没动：菜单模态阻塞是正常的，其余情况就是真卡住了
+            if !warned && !IN_MENU.load(Ordering::Relaxed) {
+                warned = true;
+                log::warn(
+                    "app",
+                    "UI 线程 3 秒没有推进，疑似卡死（托盘无响应 / 牌子不跟随通常就是这个）",
+                );
+            }
+        }
+    });
+}
+
 
 const ALL_STATES: [InputState; 6] = [
     InputState::Cn,
@@ -184,9 +224,17 @@ fn reload_config(rt: &mut Runtime) {
 
 /// 一拍：判断该不该显示、显示什么
 fn tick() {
-    let mut guard = match RT.lock() {
+    HEARTBEAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // 用 try_lock 而不是 lock：tick 里会调 Shell_NotifyIcon / UIA 这类跨进程接口，它们会泵消息，
+    // 泵进来的消息万一也想拿这把锁，lock() 就是同一线程二次加锁 —— 整个程序永久卡死。
+    // try_lock 最坏只是跳过这一拍并留一条日志。
+    let mut guard = match RT.try_lock() {
         Ok(g) => g,
-        Err(p) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            log::warn("app", "运行时状态被重入占用，本拍跳过（不会卡死）");
+            return;
+        }
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
     };
     let Some(rt) = guard.as_mut() else { return };
 
@@ -235,8 +283,12 @@ fn tick() {
         return;
     }
 
-    if !rt.theme.enabled || rt.paused {
+    if !rt.theme.enabled || PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
         hide(rt);
+        // 清掉「已经显示过什么」的记忆：恢复后哪怕状态没变也要重新画一次
+        rt.last_state = None;
+        rt.last_caret = None;
+        rt.last_drawn = None;
         return;
     }
 
@@ -525,9 +577,10 @@ fn tick() {
 
 /// 下一拍该等多久（毫秒）：高刷窗口内 6ms，否则配置的轮询间隔
 fn tick_interval_ms() -> u32 {
-    let guard = match RT.lock() {
+    let guard = match RT.try_lock() {
         Ok(g) => g,
-        Err(p) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 20,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
     };
     match guard.as_ref() {
         Some(rt) if rt.fast_until.map(|t| Instant::now() < t).unwrap_or(false) => {
@@ -538,37 +591,21 @@ fn tick_interval_ms() -> u32 {
     }
 }
 
-/// 处理托盘菜单
+/// 处理托盘菜单。
+///
+/// 注意：这里**不能**锁 RT。托盘回调可能是在 tick 内部（跨进程调用泵消息时）被派发的，
+/// 那时 tick 还持着 RT 锁，再锁一次就死锁。所以暂停状态走原子量，其余动作都不依赖 Runtime。
 fn handle_menu(hwnd: HWND) {
-    let paused = {
-        let guard = match RT.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        guard.as_ref().map(|rt| rt.paused).unwrap_or(false)
-    };
-
+    let paused = PAUSED.load(std::sync::atomic::Ordering::Relaxed);
     log::write("tray", "debug", "打开托盘菜单");
+    IN_MENU.store(true, std::sync::atomic::Ordering::Relaxed);
     let action = tray::popup_menu(hwnd, paused);
+    IN_MENU.store(false, std::sync::atomic::Ordering::Relaxed);
     log::write("tray", "debug", "托盘菜单已关闭");
     match action {
         tray::MenuAction::TogglePause => {
-            let now_paused = {
-                let mut guard = match RT.lock() {
-                    Ok(g) => g,
-                    Err(p) => p.into_inner(),
-                };
-                match guard.as_mut() {
-                    Some(rt) => {
-                        rt.paused = !rt.paused;
-                        rt.last_state = None;
-                        rt.last_caret = None;
-                        rt.last_show = None;
-                        rt.paused
-                    }
-                    None => false,
-                }
-            };
+            let now_paused = !paused;
+            PAUSED.store(now_paused, std::sync::atomic::Ordering::Relaxed);
             let tip = if now_paused { "input-tip-ng（已暂停）" } else { "input-tip-ng" };
             let _ = tray::update_tip(hwnd, tip);
             log::info("tray", &format!("提示已{}", if now_paused { "暂停" } else { "恢复" }));
@@ -776,7 +813,6 @@ pub fn run(autostarted: bool) -> i32 {
                 styles,
                 hide_rules,
                 show_rules,
-                paused: false,
                 idle_limit_ms: cfg.idle_limit_ms(),
                 last_fg: 0,
                 last_proc: String::new(),
@@ -816,6 +852,7 @@ pub fn run(autostarted: bool) -> i32 {
             if tray_ok { "托盘图标已添加" } else { "托盘图标添加失败" },
         );
 
+        spawn_watchdog();
         log::info("app", "常驻进程已就绪");
 
         // 消息循环自己充当节拍器：WM_TIMER 的粒度被系统 tick 卡在 15.6ms（约 64Hz），
