@@ -58,6 +58,9 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("symbol", "image.KR", ""),
     // 图片模式的边长（DIP）：长边贴住这个尺寸，等比缩放
     ("symbol", "image_size", "24"),
+    // 图片目录：里面按状态名放 cn.png / en.gif / caps.png … 就自动用上，
+    // 省得一个个写 image.<状态>
+    ("symbol", "image_dir", ""),
     ("symbol", "text.CN", "漢"),
     ("symbol", "text.EN", "En"),
     ("symbol", "text.CAPS", "Ca"),
@@ -216,6 +219,8 @@ pub struct SymbolTheme {
     pub switch_ms: u32,
     /// 图片模式的边长（DIP）
     pub image_size: f32,
+    /// 图片目录：按状态名找素材
+    pub image_dir: Option<String>,
 }
 
 /// 一个状态要显示的内容。文字与图片走同一套呈现管线（淡入淡出/交叉淡化/定位），
@@ -351,6 +356,11 @@ impl AppConfig {
             corner: num("corner", 6.0).max(0.0),
             switch_ms: num("switch_ms", 90.0).clamp(0.0, 600.0) as u32,
             image_size: num("image_size", 24.0).clamp(8.0, 256.0),
+            image_dir: self
+                .ini
+                .get("symbol", "image_dir")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             fg: self
                 .ini
                 .get("symbol", "fg")
@@ -375,16 +385,40 @@ impl AppConfig {
             .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_else(|| "text".to_string());
         if skin == "image" {
-            let path = self
+            let explicit = self
                 .ini
                 .get("symbol", &format!("image.{}", state.key()))
                 .map(|v| v.trim().to_string())
                 .unwrap_or_default();
-            if !path.is_empty() {
-                return Look::Image { path };
+            if !explicit.is_empty() {
+                return Look::Image { path: explicit };
+            }
+            if let Some(found) = self.image_in_dir(state) {
+                return Look::Image { path: found };
             }
         }
         Look::Text { text: self.symbol_text(state), bg: self.symbol_bg(state) }
+    }
+
+    /// 在 image_dir 里按状态名找素材（CN → cn.png / CN.png / cn.gif …）
+    fn image_in_dir(&self, state: InputState) -> Option<String> {
+        let dir = self
+            .ini
+            .get("symbol", "image_dir")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())?;
+        let key = state.key();
+        for name in [key.to_ascii_lowercase(), key.to_string()] {
+            for ext in ["png", "gif", "ico", "jpg", "webp"] {
+                for e in [ext.to_string(), ext.to_ascii_uppercase()] {
+                    let path = std::path::Path::new(&dir).join(format!("{name}.{e}"));
+                    if path.is_file() {
+                        return Some(path.display().to_string());
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn symbol_bg(&self, state: InputState) -> u32 {

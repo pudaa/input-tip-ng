@@ -317,7 +317,13 @@ fn cmd_preview(state_key: &str) -> ExitCode {
     };
     show_one(&shots[0], rect_path.as_ref());
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    // 预览时长：设置窗口里点「预览」只显示 3 秒，命令行默认 8 秒
+    let preview_ms: u64 = std::env::var("ITNG_PREVIEW_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8000)
+        .clamp(500, 30_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(preview_ms);
     let mut msg = MSG::default();
     unsafe {
         while std::time::Instant::now() < deadline {

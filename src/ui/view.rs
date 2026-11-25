@@ -37,14 +37,29 @@ const TRACK_COLOR: u32 = 0xE3E6EA;
 const SELECTED: u32 = 0xEAF1FE;
 const OK: u32 = 0x15803D;
 const WARN: u32 = 0xB45309;
-const PREVIEW_BG: u32 = 0x87CEFA;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Nav(usize),
     Toggle,
     Slider { min: f32, max: f32 },
+    /// 分段选择：options = [(写进配置的值, 显示名)]
+    Choice { options: &'static [(&'static str, &'static str)] },
+    /// 行尾的行动按钮（预览 / 打开文件 / 打开目录）
+    Button { action: Action, text: &'static str },
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Preview,
+    OpenConfig,
+    OpenLogs,
+    /// 选图片目录（图片皮肤按状态名在里面找素材）
+    PickImageDir,
+}
+
+const FOLLOW_OPTIONS: &[(&str, &str)] = &[("auto", "自动"), ("caret", "光标"), ("mouse", "鼠标")];
+const SKIN_OPTIONS: &[(&str, &str)] = &[("text", "文字"), ("image", "图片")];
 
 #[derive(Clone)]
 struct Item {
@@ -115,32 +130,54 @@ fn set_flag(cfg: &mut AppConfig, section: &str, key: &str, value: bool) {
 
 type Row = (&'static str, &'static str, &'static str, Kind);
 
-fn page_items(page: usize) -> Vec<Row> {
+fn page_items(page: usize, cfg: &AppConfig) -> Vec<Row> {
     match page {
         0 => vec![
             ("autostart", "enabled", "开机自启", Kind::Toggle),
             ("app", "idle_limit_ms", "静止多久后收起", Kind::Slider { min: 300.0, max: 4000.0 }),
-            ("app", "poll_interval_ms", "轮询间隔", Kind::Slider { min: 10.0, max: 100.0 }),
+            ("app", "poll_interval_ms", "空闲轮询间隔", Kind::Slider { min: 10.0, max: 100.0 }),
         ],
-        1 => vec![
-            ("symbol", "size", "字号（磅）", Kind::Slider { min: 8.0, max: 24.0 }),
-            ("symbol", "corner", "圆角", Kind::Slider { min: 0.0, max: 12.0 }),
-            ("symbol", "opacity", "不透明度", Kind::Slider { min: 30.0, max: 100.0 }),
+        // 外观：内容来源决定下面显示哪一组参数（图片模式没有字号圆角）
+        1 => {
+            let image = cfg
+                .ini
+                .get("symbol", "skin")
+                .map(|v| v.eq_ignore_ascii_case("image"))
+                .unwrap_or(false);
+            let mut rows = vec![("symbol", "skin", "内容来源", Kind::Choice { options: SKIN_OPTIONS })];
+            if image {
+                rows.push(("symbol", "image_size", "图片边长（像素）", Kind::Slider { min: 12.0, max: 64.0 }));
+                rows.push(("symbol", "image_dir", "图片目录（放 cn.png / en.gif…）",
+                           Kind::Button { action: Action::PickImageDir, text: "选择…" }));
+            } else {
+                rows.push(("symbol", "size", "字号（磅）", Kind::Slider { min: 8.0, max: 24.0 }));
+                rows.push(("symbol", "corner", "圆角", Kind::Slider { min: 0.0, max: 12.0 }));
+            }
+            rows.push(("symbol", "opacity", "不透明度", Kind::Slider { min: 30.0, max: 100.0 }));
+            rows.push(("symbol", "switch_ms", "切换过渡（ms，0=立即）", Kind::Slider { min: 0.0, max: 300.0 }));
+            rows.push(("", "", "预览提示牌", Kind::Button { action: Action::Preview, text: "显示 3 秒" }));
+            rows
+        }
+        // 跟随：位置与动效参数，都是最近常调的
+        2 => vec![
+            ("symbol", "follow", "跟随方式", Kind::Choice { options: FOLLOW_OPTIONS }),
             ("symbol", "offset_x", "光标右缘间距", Kind::Slider { min: -20.0, max: 40.0 }),
-            // 鼠标模式的间距：调这里立刻生效（常驻进程会热加载配置）
             ("symbol", "mouse_offset_x", "鼠标右缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
             ("symbol", "mouse_offset_y", "鼠标下缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
-            ("symbol", "hide_delay_ms", "停留时间", Kind::Slider { min: 500.0, max: 6000.0 }),
+            ("symbol", "jitter_px", "抖动死区（像素）", Kind::Slider { min: 0.0, max: 6.0 }),
+            ("symbol", "hide_delay_ms", "停留时间（ms）", Kind::Slider { min: 500.0, max: 6000.0 }),
         ],
         _ => vec![
             ("inject", "enabled", "注入式读取光标", Kind::Toggle),
+            ("", "", "配置文件 config.ini", Kind::Button { action: Action::OpenConfig, text: "打开" }),
+            ("", "", "日志目录", Kind::Button { action: Action::OpenLogs, text: "打开" }),
         ],
     }
 }
 
-fn layout(page: usize, w_dip: f32) -> Vec<Item> {
+fn layout(page: usize, w_dip: f32, cfg: &AppConfig) -> Vec<Item> {
     let mut items = Vec::new();
-    for i in 0..3 {
+    for i in 0..4 {
         items.push(Item {
             kind: Kind::Nav(i),
             rect: RECT {
@@ -156,7 +193,7 @@ fn layout(page: usize, w_dip: f32) -> Vec<Item> {
     }
     let left = NAV_W + PAD;
     let row_w = w_dip - left - PAD;
-    for (i, (section, key, label, kind)) in page_items(page).into_iter().enumerate() {
+    for (i, (section, key, label, kind)) in page_items(page, cfg).into_iter().enumerate() {
         let top = PAD + 36.0 + i as f32 * ROW_H;
         items.push(Item {
             kind,
@@ -213,7 +250,7 @@ fn toggle_autostart(state: &mut crate::ui::State) {
 pub fn invalidate(hwnd: HWND, state: &crate::ui::State) -> Result<(), ()> {
     let (w, h) = crate::ui::client_size(hwnd);
     let scale = crate::ui::dpi_of(hwnd) as f32 / 96.0;
-    let items = layout(state.page, w as f32 / scale);
+    let items = layout(state.page, w as f32 / scale, &state.cfg);
     let _ = h;
     VIEW.with(|v| v.borrow_mut().items = items);
     unsafe {
@@ -267,8 +304,8 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
         fill_rect(&rt, 0.0, 0.0, NAV_W, h, CARD);
         draw_text(&dw, &rt, "input-tip-ng", PAD - 4.0, 24.0, 15.0, TEXT);
 
-        let items = layout(state.page, w);
-        let nav_names = ["常规", "提示", "规则"];
+        let items = layout(state.page, w, &state.cfg);
+        let nav_names = ["常规", "外观", "跟随", "规则"];
         for item in &items {
             let r = rect_f(&item.rect);
             match item.kind {
@@ -338,24 +375,45 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
                     );
                     fill_circle(&rt, r.left + track_w * ratio, track_y + 2.0, 7.0, ACCENT);
                 }
+                Kind::Choice { options } => {
+                    draw_text(&dw, &rt, item.label, r.left, r.top + 6.0, 14.0, TEXT);
+                    let current = state
+                        .cfg
+                        .ini
+                        .get(item.section, item.key)
+                        .unwrap_or("")
+                        .to_string();
+                    for (i, seg) in choice_rects(r, options.len()).iter().enumerate() {
+                        let (value, name) = options[i];
+                        let selected = current.eq_ignore_ascii_case(value)
+                            || (current.is_empty() && i == 0);
+                        fill_round(&rt, *seg, 7.0, if selected { ACCENT } else { TRACK_COLOR });
+                        draw_text(
+                            &dw,
+                            &rt,
+                            name,
+                            seg.left + label_pad(seg, name),
+                            seg.top + 4.0,
+                            13.0,
+                            if selected { 0xFFFFFF } else { MUTED },
+                        );
+                    }
+                }
+                Kind::Button { action, text } => {
+                    draw_text(&dw, &rt, item.label, r.left, r.top + 6.0, 14.0, TEXT);
+                    let b = button_rect(r);
+                    fill_round(&rt, b, 7.0, SELECTED);
+                    draw_text(&dw, &rt, text, b.left + label_pad(&b, text), b.top + 4.0, 13.0, ACCENT);
+                    // 这类行有个「当前值」（比如图片目录），缩略画在标签下面
+                    if !item.key.is_empty() {
+                        let value = state.cfg.ini.get(item.section, item.key).unwrap_or("");
+                        let shown = elide(value, 34);
+                        let color = if value.is_empty() { MUTED } else { MUTED };
+                        let text = if value.is_empty() { "未选择".to_string() } else { shown };
+                        draw_text(&dw, &rt, &text, r.left, r.top + 26.0, 12.0, color);
+                    }
+                }
             }
-        }
-
-        // 提示页：右上角实时预览
-        if state.page == 1 {
-            let size = num(&state.cfg, "symbol", "size", 11.0) * 4.0 / 3.0;
-            let side = (size * 2.2).max(24.0);
-            let x = w - PAD - side;
-            let y = PAD + 36.0;
-            let corner = num(&state.cfg, "symbol", "corner", 7.0);
-            fill_round(
-                &rt,
-                D2D_RECT_F { left: x, top: y, right: x + side, bottom: y + side },
-                corner,
-                PREVIEW_BG,
-            );
-            let text_size = size * 0.8;
-            draw_text(&dw, &rt, "En", x + side * 0.24, y + side * 0.26, text_size, 0xFFFFFF);
         }
 
         let _ = rt.EndDraw(None, None);
@@ -431,6 +489,28 @@ pub fn on_mouse(
                     VIEW.with(|v| v.borrow_mut().drag = Some(idx));
                     return true;
                 }
+                Kind::Choice { options } => {
+                    let r = rect_f(&item.rect);
+                    for (i, seg) in choice_rects(r, options.len()).iter().enumerate() {
+                        if inside(seg, x, y) {
+                            set_text(&mut state.cfg, item.section, item.key, options[i].0);
+                            let _ = invalidate(hwnd, state);
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                Kind::Button { action, .. } => {
+                    let r = rect_f(&item.rect);
+                    if inside(&button_rect(r), x, y) {
+                        if let Some(dir) = run_action(action) {
+                            set_text(&mut state.cfg, "symbol", "image_dir", &dir);
+                            let _ = invalidate(hwnd, state);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
             }
         }
     }
@@ -453,6 +533,100 @@ fn autostart_line(state: &crate::ui::State) -> (String, u32) {
         return ("未生效：开发路径未登记自启（[autostart] allow_dev_path）".to_string(), WARN);
     }
     (format!("未生效：{}", st.task.detail), WARN)
+}
+
+/// 分段选择的每段矩形。绘制与命中测试都走这里，避免两边算不一样
+fn choice_rects(r: D2D_RECT_F, n: usize) -> Vec<D2D_RECT_F> {
+    const SEG_W: f32 = 56.0;
+    const GAP: f32 = 6.0;
+    const H: f32 = 26.0;
+    let total = n as f32 * SEG_W + (n.saturating_sub(1)) as f32 * GAP;
+    let x0 = r.right - total;
+    let y0 = r.top + 2.0;
+    (0..n)
+        .map(|i| {
+            let x = x0 + i as f32 * (SEG_W + GAP);
+            D2D_RECT_F { left: x, top: y0, right: x + SEG_W, bottom: y0 + H }
+        })
+        .collect()
+}
+
+fn button_rect(r: D2D_RECT_F) -> D2D_RECT_F {
+    const W: f32 = 88.0;
+    const H: f32 = 26.0;
+    D2D_RECT_F { left: r.right - W, top: r.top + 2.0, right: r.right, bottom: r.top + 2.0 + H }
+}
+
+fn inside(r: &D2D_RECT_F, x: i32, y: i32) -> bool {
+    let (x, y) = (x as f32, y as f32);
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// 小控件里粗略居中：按 13px 字号估算文本宽度即可，不需要精确排版
+fn label_pad(r: &D2D_RECT_F, text: &str) -> f32 {
+    let w = text.chars().count() as f32 * 13.0;
+    (((r.right - r.left) - w) / 2.0).max(6.0)
+}
+
+fn set_text(cfg: &mut AppConfig, section: &str, key: &str, value: &str) {
+    cfg.ini.set(section, key, value);
+    let _ = cfg.save();
+}
+
+/// 路径太长时从左侧省略：保留尾部（目录名比盘符有用）
+fn elide(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 2 {
+        return text.to_string();
+    }
+    let tail: String = chars[chars.len() - (max_chars - 1)..].iter().collect();
+    format!("…{tail}")
+}
+
+/// 执行按钮动作；需要回填配置的（选目录）把结果返回给调用方
+fn run_action(action: Action) -> Option<String> {
+    match action {
+        // 预览走真实的 --preview：屏幕上出现的就是最终效果，不是画个近似图
+        Action::Preview => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe)
+                    .arg("--preview")
+                    .arg("CN")
+                    .env("ITNG_PREVIEW_MS", "3000")
+                    .spawn();
+            }
+        }
+        Action::OpenConfig => {
+            let path = crate::log::root_dir().join("config.ini");
+            let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+        }
+        Action::OpenLogs => {
+            let _ = std::process::Command::new("explorer.exe").arg(crate::log::log_dir()).spawn();
+        }
+        Action::PickImageDir => return pick_folder(),
+    }
+    None
+}
+
+/// 系统文件夹选择器（IFileOpenDialog + FOS_PICKFOLDERS）
+fn pick_folder() -> Option<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut options = dialog.GetOptions().ok()?;
+        options |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
+        dialog.SetOptions(options).ok()?;
+        dialog.Show(None).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok()?;
+        CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
+        Some(path)
+    }
 }
 
 fn rect_f(r: &RECT) -> D2D_RECT_F {
