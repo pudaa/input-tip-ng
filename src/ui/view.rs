@@ -38,7 +38,7 @@ const SELECTED: u32 = 0xEAF1FE;
 const OK: u32 = 0x15803D;
 const WARN: u32 = 0xB45309;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Nav(usize),
     Toggle,
@@ -47,9 +47,17 @@ enum Kind {
     Choice { options: &'static [(&'static str, &'static str)] },
     /// 行尾的行动按钮（预览 / 打开文件 / 打开目录）
     Button { action: Action, text: &'static str },
+    /// 一排预设色块：点一下就换该状态的底色
+    Swatches,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// 状态底色候选。都按「白字可读」挑的中深色；原来几个默认色也在里面
+const SWATCHES: [u32; 10] = [
+    0xA4622D, 0x3B82F6, 0x22C1A3, 0x7C3AED, 0xDC2626, 0x475569, 0x16A34A, 0xEA580C,
+    0x87CEFA, 0xFFD166,
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Action {
     Preview,
     OpenConfig,
@@ -158,8 +166,17 @@ fn page_items(page: usize, cfg: &AppConfig) -> Vec<Row> {
             rows.push(("", "", "预览提示牌", Kind::Button { action: Action::Preview, text: "显示 3 秒" }));
             rows
         }
-        // 跟随：位置与动效参数，都是最近常调的
+        // 状态：六个状态的底色，点色块直接换
         2 => vec![
+            ("symbol", "bg.CN", "中文", Kind::Swatches),
+            ("symbol", "bg.EN", "英文", Kind::Swatches),
+            ("symbol", "bg.CAPS", "大写锁定", Kind::Swatches),
+            ("symbol", "bg.US", "美式键盘", Kind::Swatches),
+            ("symbol", "bg.JP", "日文", Kind::Swatches),
+            ("symbol", "bg.KR", "韩文", Kind::Swatches),
+        ],
+        // 跟随：位置与动效参数，都是最近常调的
+        3 => vec![
             ("symbol", "follow", "跟随方式", Kind::Choice { options: FOLLOW_OPTIONS }),
             ("symbol", "offset_x", "光标右缘间距", Kind::Slider { min: -20.0, max: 40.0 }),
             ("symbol", "mouse_offset_x", "鼠标右缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
@@ -177,7 +194,7 @@ fn page_items(page: usize, cfg: &AppConfig) -> Vec<Row> {
 
 fn layout(page: usize, w_dip: f32, cfg: &AppConfig) -> Vec<Item> {
     let mut items = Vec::new();
-    for i in 0..4 {
+    for i in 0..5 {
         items.push(Item {
             kind: Kind::Nav(i),
             rect: RECT {
@@ -305,7 +322,7 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
         draw_text(&dw, &rt, "input-tip-ng", PAD - 4.0, 24.0, 15.0, TEXT);
 
         let items = layout(state.page, w, &state.cfg);
-        let nav_names = ["常规", "外观", "跟随", "规则"];
+        let nav_names = ["常规", "外观", "状态", "跟随", "规则"];
         for item in &items {
             let r = rect_f(&item.rect);
             match item.kind {
@@ -399,7 +416,35 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
                         );
                     }
                 }
-                Kind::Button { action, text } => {
+                Kind::Swatches => {
+                    draw_text(&dw, &rt, item.label, r.left, r.top + 6.0, 14.0, TEXT);
+                    // 状态名后面缀上它当前的文字（漢 / En / Ca…），一眼知道是哪一档
+                    let text_key = item.key.trim_start_matches("bg.");
+                    let sample = state
+                        .cfg
+                        .ini
+                        .get("symbol", &format!("text.{text_key}"))
+                        .unwrap_or("")
+                        .to_string();
+                    draw_text(&dw, &rt, &sample, r.left + 62.0, r.top + 8.0, 12.0, MUTED);
+                    let current = state
+                        .cfg
+                        .ini
+                        .get(item.section, item.key)
+                        .and_then(crate::config::parse_color)
+                        .unwrap_or(0);
+                    for (i, seg) in swatch_rects(r).iter().enumerate() {
+                        let rgb = SWATCHES[i];
+                        if rgb == current {
+                            // 选中态：深色描边 + 一道白缝隙。只按底色亮度换描边颜色的话，
+                            // 浅色块配上白圈在白底上会「消失」，所以统一用深色 + 缝隙
+                            fill_round(&rt, expand(*seg, 4.0), 8.0, TEXT);
+                            fill_round(&rt, expand(*seg, 2.0), 6.5, CARD);
+                        }
+                        fill_round(&rt, *seg, 5.0, rgb);
+                    }
+                }
+                Kind::Button { text, .. } => {
                     draw_text(&dw, &rt, item.label, r.left, r.top + 6.0, 14.0, TEXT);
                     let b = button_rect(r);
                     fill_round(&rt, b, 7.0, SELECTED);
@@ -489,6 +534,24 @@ pub fn on_mouse(
                     VIEW.with(|v| v.borrow_mut().drag = Some(idx));
                     return true;
                 }
+                Kind::Swatches => {
+                    let r = rect_f(&item.rect);
+                    for (i, seg) in swatch_rects(r).iter().enumerate() {
+                        if inside(seg, x, y) {
+                            set_text(
+                                &mut state.cfg,
+                                item.section,
+                                item.key,
+                                &format!("0x{:06X}", SWATCHES[i]),
+                            );
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                            return true;
+                        }
+                    }
+                    return false;
+                }
                 Kind::Choice { options } => {
                     let r = rect_f(&item.rect);
                     for (i, seg) in choice_rects(r, options.len()).iter().enumerate() {
@@ -549,6 +612,34 @@ fn choice_rects(r: D2D_RECT_F, n: usize) -> Vec<D2D_RECT_F> {
             D2D_RECT_F { left: x, top: y0, right: x + SEG_W, bottom: y0 + H }
         })
         .collect()
+}
+
+/// 色块从标签右侧开始排，尺寸按剩余宽度自适应 —— 窗口被拖窄或换到小屏时不会溢出
+fn swatch_rects(r: D2D_RECT_F) -> Vec<D2D_RECT_F> {
+    const X0: f32 = 112.0;
+    const MAX_S: f32 = 20.0;
+    const GAP: f32 = 4.0;
+    let n = SWATCHES.len() as f32;
+    let avail = (r.right - r.left - X0).max(24.0);
+    let size = ((avail - (n - 1.0) * GAP) / n).clamp(8.0, MAX_S);
+    let x0 = r.left + X0;
+    let y0 = r.top + 6.0;
+    (0..SWATCHES.len())
+        .map(|i| {
+            let x = x0 + i as f32 * (size + GAP);
+            D2D_RECT_F { left: x, top: y0, right: x + size, bottom: y0 + size }
+        })
+        .collect()
+}
+
+/// 四周外扩若干像素（画描边和缝隙用）
+fn expand(r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: r.left - by,
+        top: r.top - by,
+        right: r.right + by,
+        bottom: r.bottom + by,
+    }
 }
 
 fn button_rect(r: D2D_RECT_F) -> D2D_RECT_F {

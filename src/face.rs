@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{HSTRING, GUID, Interface};
+use windows::core::{HSTRING, Interface};
 
 /// 一帧 GIF 缺省时长（毫秒）：元数据取不到时的兜底
 const DEFAULT_FRAME_MS: u32 = 100;

@@ -14,9 +14,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, MSG, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, MSG, PostQuitMessage, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSW,
+    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 pub const CLASS_NAME: &str = "InputTipNgSettings";
@@ -64,6 +65,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 LRESULT(0)
             }
+            // 拖到另一块屏幕上（DPI 变了）要按新缩放重新排一次，否则还按旧 DIP 画、会被切掉
+            WM_DPICHANGED => {
+                if !state_ptr.is_null() {
+                    let _ = view::invalidate(hwnd, &*state_ptr);
+                }
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -94,15 +102,23 @@ pub fn run() -> i32 {
         RegisterClassW(&wc);
 
         let title = wide("input-tip-ng 设置");
+        // 打开时居中：固定坐标在多屏/不同分辨率下会跑到奇奇怪怪的地方
+        const W: i32 = 760;
+        const H: i32 = 560;
+        let (x, y) = unsafe {
+            let sw = GetSystemMetrics(SM_CXSCREEN).max(W);
+            let sh = GetSystemMetrics(SM_CYSCREEN).max(H);
+            ((sw - W) / 2, (sh - H) / 2)
+        };
         let hwnd = match CreateWindowExW(
             WS_EX_APPWINDOW,
             PCWSTR::from_raw(class.as_ptr()),
             PCWSTR::from_raw(title.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            200,
-            120,
-            760,
-            560,
+            x,
+            y,
+            W,
+            H,
             None,
             None,
             Some(instance.into()),

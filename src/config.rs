@@ -184,7 +184,7 @@ fn default_ini() -> Ini {
     ini
 }
 
-fn parse_color(v: &str) -> Option<u32> {
+pub fn parse_color(v: &str) -> Option<u32> {
     let s = v.trim();
     let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
     u32::from_str_radix(s, 16).ok()
