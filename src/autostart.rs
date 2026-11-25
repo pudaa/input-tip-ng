@@ -89,6 +89,71 @@ pub fn is_dev_path(exe: &Path) -> bool {
     t.contains("\\target\\debug\\") || t.contains("\\target\\release\\")
 }
 
+/// 开发构建的「项目根目录」：`<root>\target\release\x.exe` → `<root>`
+fn project_root(exe: &Path) -> Option<std::path::PathBuf> {
+    let dir = exe.parent()?; // ...\target\release
+    let profile = dir.file_name()?.to_string_lossy().to_lowercase();
+    if profile != "release" && profile != "debug" {
+        return None;
+    }
+    let target = dir.parent()?; // ...\target
+    if !target.file_name()?.to_string_lossy().eq_ignore_ascii_case("target") {
+        return None;
+    }
+    target.parent().map(|p| p.to_path_buf())
+}
+
+/// 自启要登记的 exe 路径。
+///
+/// 从 `target\release` 直接跑的时候，把副本放到项目根目录再登记：
+/// 既不用往 C 盘塞一份（老大明确不喜欢），也不会被 `cargo clean` 一锅端。
+/// 不是开发构建就原地登记。
+pub fn install_target(current: &Path) -> PathBuf {
+    match project_root(current) {
+        Some(root) => root.join(current.file_name().unwrap_or("input-tip-ng.exe".as_ref())),
+        None => current.to_path_buf(),
+    }
+}
+
+/// 覆盖目标文件。目标正在运行时（自启拉起来的那份），Windows 不允许直接覆盖，
+/// 但允许改名：先把它挪成 .old.exe，再写新的，能删就删掉旧的。
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::copy(src, dst) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let bak = dst.with_extension("old.exe");
+            let _ = std::fs::remove_file(&bak);
+            std::fs::rename(dst, &bak)?;
+            std::fs::copy(src, dst)?;
+            // 旧文件可能还被占用着，删不掉就留着，下次安装时再清
+            let _ = std::fs::remove_file(&bak);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 保证登记用的副本存在且不比当前 exe 旧；返回最终要登记的路径
+pub fn ensure_copy(current: &Path) -> Result<PathBuf, String> {
+    let target = install_target(current);
+    if same_path(&target.display().to_string(), &current.display().to_string()) {
+        return Ok(target);
+    }
+    let fresh_enough = match (std::fs::metadata(&target), std::fs::metadata(current)) {
+        (Ok(t), Ok(c)) => match (t.modified(), c.modified()) {
+            (Ok(tm), Ok(cm)) => tm >= cm && t.len() == c.len(),
+            _ => t.len() == c.len(),
+        },
+        _ => false,
+    };
+    if !fresh_enough {
+        replace_file(current, &target)
+            .map_err(|e| format!("复制 exe 到 {} 失败: {e}", target.display()))?;
+        log::info("autostart", &format!("已把 exe 复制到 {}", target.display()));
+    }
+    Ok(target)
+}
+
 fn exe_dir(exe: &Path) -> String {
     exe.parent().map(|p| p.display().to_string()).unwrap_or_default()
 }
@@ -358,6 +423,7 @@ pub fn remove_run() -> bool {
 /// 按已注册的任务立刻启动一次。用来验证「任务装好了但没跑起来」这类问题：
 /// 它走的路径与登录触发完全一致（同样的 exe、同样的 --autostart 参数）。
 pub fn run_task_now() -> Result<(), String> {
+    let _ = ensure_copy(&current_exe());
     unsafe {
         let service = connect()?;
         let root = service
@@ -384,6 +450,8 @@ pub fn remove_task() -> bool {
 
 /// 按首选方式安装自启，失败时回退到另一种，并清理另一种的残留避免双启。
 pub fn install_preferring(exe: &Path, delay_secs: u32, prefer: Method) -> Result<Method, String> {
+    // 开发构建先落一份副本到项目根目录，再拿副本路径去登记
+    let exe = &ensure_copy(exe)?;
     match prefer {
         Method::Task => match install_task(exe, delay_secs) {
             Ok(()) => {
@@ -424,13 +492,18 @@ pub fn uninstall() {
 
 #[derive(Debug, Clone)]
 pub struct Status {
+    /// 自启要登记的路径（开发构建时是项目根目录下的副本）
     pub exe: PathBuf,
+    /// 当前进程的 exe
+    pub running: PathBuf,
+    /// 登记的 exe 文件是否真的存在
+    pub installed: bool,
     pub method: Method,
     pub enabled: bool,
     pub healthy: bool,
     pub task: TaskCheck,
     pub run_value: Option<String>,
-    /// exe 在 cargo 构建目录里（默认不登记自启）
+    /// 要登记的 exe 还在 cargo 构建目录里（只有自定义 target 目录才会这样）
     pub dev_path: bool,
     /// 开发路径是否已被显式放行
     pub dev_allowed: bool,
@@ -439,7 +512,13 @@ pub struct Status {
 impl Status {
     pub fn describe(&self) -> String {
         let mut s = String::new();
-        s.push_str(&format!("程序路径: {}\n", self.exe.display()));
+        s.push_str(&format!("登记路径: {}\n", self.exe.display()));
+        if self.running != self.exe {
+            s.push_str(&format!("当前运行: {}\n", self.running.display()));
+        }
+        if !self.installed {
+            s.push_str("注意: 登记的 exe 不存在（cargo clean 或手工删过），需要重新安装自启\n");
+        }
         s.push_str(&format!(
             "配置方式: {}（启用={}）\n",
             self.method.as_str(),
@@ -469,13 +548,16 @@ impl Status {
 
 /// 读取当前状态（不做修改）
 pub fn status(cfg: &AppConfig) -> Status {
-    let exe = current_exe();
+    let running = current_exe();
+    let exe = install_target(&running);
+    let installed = exe.exists();
     let task = check_task(&exe);
     let run_value = check_run(&exe);
     let method = Method::parse(cfg.autostart_method());
     let enabled = cfg.autostart_enabled();
 
-    let healthy = match method {
+    let healthy = installed
+        && match method {
         Method::Task => task.healthy(),
         Method::RunKey => run_value
             .as_deref()
@@ -485,7 +567,7 @@ pub fn status(cfg: &AppConfig) -> Status {
 
     let dev_path = is_dev_path(&exe);
     let dev_allowed = cfg.autostart_allow_dev_path();
-    Status { exe, method, enabled, healthy, task, run_value, dev_path, dev_allowed }
+    Status { exe, running, installed, method, enabled, healthy, task, run_value, dev_path, dev_allowed }
 }
 
 /// 自检 + 自愈。返回是否健康；任何修复都会写日志。
@@ -511,6 +593,14 @@ pub fn verify_and_repair(cfg: &mut AppConfig) -> bool {
                 let _ = remove_task();
             }
         }
+    }
+
+    // 副本被删了、或者比当前构建旧（重新编译过）：先补/刷新，否则登录跑的是老版本
+    if st.enabled && st.running != st.exe {
+        if let Err(e) = ensure_copy(&st.running) {
+            log::error("autostart", &format!("刷新登记的 exe 失败: {e}"));
+        }
+        st = status(cfg);
     }
 
     // 开发构建（target\debug|release）默认不登记自启：避免测试时把临时路径写进登录项。
