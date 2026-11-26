@@ -23,6 +23,7 @@ mod migrate;
 mod process;
 mod state;
 mod symbol;
+mod token;
 mod tray;
 mod ui;
 

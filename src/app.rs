@@ -797,6 +797,33 @@ pub fn run(autostarted: bool) -> i32 {
         ),
     );
 
+    // 数据目录写不进去（典型是从打包应用/Files 里双击启动，继承了 AppContainer 沙箱）：
+    // 日志、钩子 DLL、托盘图标会一起失效，界面看起来像「程序坏了」。这里直接把原因说出来。
+    if let Some(err) = log::last_fail() {
+        let text = format!(
+            "input-tip-ng 写不进数据目录：\n{}\n\n错误：{err}\n当前进程身份：{}\n\n\
+             如果是从「Files」或其它打包应用（微软商店应用）里双击启动的，\
+             它会把子进程关进同一个沙箱：日志、托盘图标、注入都会失效。\n\
+             请改用 Win+R 输入下面的路径启动：\n{}",
+            log::root_dir().display(),
+            crate::token::describe(),
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "input-tip-ng.exe".into())
+        );
+        unsafe {
+            let body = wide(&text);
+            let title = wide("input-tip-ng 启动警告");
+            windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                None,
+                windows::core::PCWSTR::from_raw(body.as_ptr()),
+                windows::core::PCWSTR::from_raw(title.as_ptr()),
+                windows::Win32::UI::WindowsAndMessaging::MB_OK
+                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
+            );
+        }
+    }
+
     let mutex_name = wide("Local\\input-tip-ng-singleton");
 
     unsafe {

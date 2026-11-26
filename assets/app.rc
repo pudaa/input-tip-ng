@@ -1,1 +1,27 @@
 1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "input-tip-ng"
+      VALUE "FileDescription", "输入法状态提示（光标旁文字牌）"
+      VALUE "FileVersion", "0.1.0.0"
+      VALUE "InternalName", "input-tip-ng"
+      VALUE "OriginalFilename", "input-tip-ng.exe"
+      VALUE "ProductName", "input-tip-ng"
+      VALUE "ProductVersion", "0.1.0.0"
+      VALUE "LegalCopyright", "AGPL-3.0-only"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END
