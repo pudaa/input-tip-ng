@@ -60,6 +60,9 @@ static mut TASKBAR_CREATED: u32 = 0;
 
 const WINDOW_CLASS: &str = "InputTipNgResidentWindow";
 
+/// 第二次启动时用它敲一下已经在跑的实例（用户以为没启动时给个气泡）
+const WM_ALREADY_RUNNING: u32 = 0x8000 + 0x62;
+
 struct Runtime {
     window: isize,
     symbol: isize,
@@ -728,6 +731,18 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ALREADY_RUNNING => {
+            log::write("app", "info", "又一次启动被挡下（已在运行），弹出气泡提示");
+            let ok = tray::balloon(
+                hwnd,
+                "input-tip-ng 已在运行",
+                "不用重复启动。图标在通知区，可能在「显示隐藏的图标」里。",
+            );
+            if !ok {
+                log::write("tray", "warn", "气泡提示发送失败");
+            }
+            LRESULT(0)
+        }
         tray::WM_TRAY => {
             // 经典回调格式：lParam 低位是鼠标消息
             let mouse = (lparam.0 & 0xFFFF) as u32;
@@ -794,6 +809,17 @@ pub fn run(autostarted: bool) -> i32 {
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log::info("app", "已有实例在运行，本次启动退出");
+            // 别让用户以为「双击没反应＝程序没装好」：通知老实例弹个气泡，
+            // 说明它在跑、图标在通知区（很可能被收进了溢出区）
+            let class = wide(WINDOW_CLASS);
+            if let Ok(existing) = FindWindowW(
+                windows::core::PCWSTR::from_raw(class.as_ptr()),
+                windows::core::PCWSTR::null(),
+            ) {
+                if !existing.0.is_null() {
+                    let _ = PostMessageW(Some(existing), WM_ALREADY_RUNNING, WPARAM(0), LPARAM(0));
+                }
+            }
             let _ = CloseHandle(mutex);
             return 0;
         }

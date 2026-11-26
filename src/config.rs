@@ -84,7 +84,7 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     // 注入式光标读取：默认关闭（需要签名后才建议开）
     ("inject", "enabled", "true"),
     // 需要注入的应用：只有 Chromium 系（自绘光标）才用得上 TSF，其余进程不必付这个成本
-    ("inject", "exes", "chrome.exe,msedge.exe,Code.exe,Cursor.exe,Typora.exe,WorkBuddy.exe,Weixin.exe,WeChat.exe,QQ.exe,DingTalk.exe,Feishu.exe,Notion.exe,Obsidian.exe,Slack.exe,Teams.exe"),
+    ("inject", "exes", "chrome.exe,msedge.exe,Code.exe,Cursor.exe,Typora.exe,WorkBuddy.exe,DSH-Web.exe,Weixin.exe,WeChat.exe,QQ.exe,DingTalk.exe,Feishu.exe,Notion.exe,Obsidian.exe,Slack.exe,Teams.exe"),
 ];
 
 #[derive(Debug, Clone, Default)]

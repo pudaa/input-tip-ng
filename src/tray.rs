@@ -6,8 +6,8 @@
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Shell::{
-    NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
@@ -68,6 +68,20 @@ pub fn add(hwnd: HWND, tip: &str) -> bool {
 
 pub fn update_tip(hwnd: HWND, tip: &str) -> bool {
     let data = make_data(hwnd, tip);
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
+}
+
+/// 弹一个气泡：第二次启动时告诉用户「我已经在跑了」，别以为没启动
+pub fn balloon(hwnd: HWND, title: &str, text: &str) -> bool {
+    let mut data = make_data(hwnd, "");
+    data.uFlags = NIF_INFO | NIF_GUID | NIF_ICON | NIF_MESSAGE;
+    data.dwInfoFlags = NIIF_INFO;
+    let t = wide(title);
+    let n = t.len().min(data.szInfoTitle.len());
+    data.szInfoTitle[..n].copy_from_slice(&t[..n]);
+    let b = wide(text);
+    let n = b.len().min(data.szInfo.len());
+    data.szInfo[..n].copy_from_slice(&b[..n]);
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
 }
 
