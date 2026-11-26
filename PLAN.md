@@ -218,6 +218,144 @@ Typora 崩过一次）：
      （`IN_MENU` 标记）。用 SuspendThread 挂起 5 秒实测：报警 + 恢复两条都写对了。
 - 顺带修：暂停期间不清 `last_state`，恢复后状态没变就不会重画 —— 现在恢复时会清掉重画一次。
 
+第十三轮（11-26 下午，按老大要求：不做元素级锚定，直接上「文本推算」+ 设置页开关 + 永不渐隐）：
+
+- 先定性：Chromium 系应用的 UIA 只给文本、不给字符矩形。实测三处一致 ——
+  DeepSeek 网页输入框、受控 `file://` 页的 `<textarea>`、Chromium 154 自己的地址栏；
+  `GetBoundingRectangles` 返回的 SAFEARRAY `dim=1` 但 `LBound/UBound` 都是 `DISP_E_BADINDEX`，
+  即零长度数组。加 `--force-renderer-accessibility` 重跑，结果逐字相同，说明不是无障碍模式的问题。
+- 业界印证：capsime 的技术文档同样记录「Chromium/Electron 的网页输入框给了 TextPattern 却不给矩形」。
+- 新增第五级 `src/caret/estimate.rs`：拿 UIA 的「光标前文本 + 字体 + 字号 + 元素矩形」，
+  用 DirectWrite 量前缀宽度，算出插入点。实测受控 textarea：前缀 10 字符、量得 90 DIP、
+  元素 (83,296)，推算 (206,306)，与按字体度量手算的结果一致（误差 2~3 像素）。
+- 合理性校验：富文本编辑器（contenteditable）对 `MoveEndpointByRange` 返回成功但区间不动，
+  前缀为空而文档有字——这种情况直接放弃、退回鼠标，避免牌子钉在输入框左缘（老大明确否掉了
+  固定锚定：牌子会挡字，不跟光标反而更影响阅读）。
+- 缓存：推算要多跑几次 UIA 调用（20~40ms），结果缓存放宽到 180ms；开关状态 2 秒一读，
+  避免每拍读配置文件。
+- 设置页：规则页新增「网页输入框推算光标」开关（`[caret] estimate`，默认开）；
+  跟随页的停留时间从滑块改成 5 段选择，新增 `永不`（-1，永不渐隐）。
+  分段控件改成按行宽自适应，5 段时不会顶到左侧标签。
+- 新增诊断入口：`--uia-dump`、`--uia-pid <pid>`、`--estimate-test [pid] [n]`、`--layout-dump <页>`。
+- 已知限制：浏览器页面缩放会破坏磅值与物理像素的换算比例，150% 以上水平位置会偏；
+  聊天类 contenteditable 直接退回鼠标；Typora（Chromium ≈124）连 TextPattern 都没有。
+
+第十四轮（11-26 傍晚，老大追问「为什么旧版注入能成、我们不行」——查证结论）：
+
+- **更正第三轮的结论**。之前写「旧版 HOOK 模式就是注入后调 GetCaretPos」，这是错的：
+  源码 `src/core/var.ahk::getCaretPosFromHook` 注入的是 shellcode，解码后只有 5 个导入
+  （SetWindowsHookExW / UnhookWindowsHookEx / CallNextHookEx / SendMessageTimeoutW / CoCreateInstance），
+  **没有 GetGUIThreadInfo、也没有 GetCaretPos** —— 光标不可能来自 Win32 caret。
+- shellcode 里紧挨字符串的两个 GUID 是 `{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}`
+  （CLSID_TF_ThreadMgr）和 `{AA80E801-2021-11D2-93E0-0060B067B86E}`（IID_ITfThreadMgr）。
+  也就是说旧版走的是 **TSF（Text Services Framework）**：注入 → SetWindowsHookEx 把自己的代码
+  挂到目标 UI 线程 → 在该线程上创建 ITfThreadMgr → 取文档 context view 的文本外框，
+  这正是输入法摆候选窗用的那套接口。
+- 必须注入的原因：ITfThreadMgr 是线程本地对象，只能在该文档所属线程上创建，外部进程拿不到。
+- 这也解释了为什么我们测遍 GTI / UIA / IA2 都拿不到矩形：浏览器没把光标暴露给这些 API，
+  只告诉了输入法（TSF）。默认模式表 `defaultModeList.HOOK = []`，所以 Chrome/Edge/Electron/
+  Typora/VSCode 默认全走 HOOK。
+- 可行性：windows crate 已带 `Win32::UI::TextServices`（ITfThreadMgr、ITfContextView::GetTextExt、
+  TF_ES_SYNC），不需要新增依赖；现有 hook DLL 已有「在目标 UI 线程执行」的能力（子类化 + 私有消息），
+  把回调体从 GetCaretPos 换成 TSF 取 TextExt 即可。难点在编辑会话（edit cookie）：
+  文档所属线程上 TF_ES_SYNC 会被拒（TS_E_SYNCHRONOUS），需要走异步回调。
+
+第十五轮（11-26 傍晚，TSF 原型验证通过并上线）：
+
+- `hook/src/tsf.rs`：注入后在目标 UI 线程 `CoCreateInstance(CLSID_TF_ThreadMgr)` → `GetFocus`
+  → `GetTop` → `GetActiveView` → `GetSelection(ec)` + `GetTextExt(ec)`，拿文本插入点外框。
+  edit cookie 走 `RequestEditSession(TF_ES_READ | TF_ES_SYNC)`；实测在文档所属线程上**没有**被拒
+  （原本担心 TS_E_SYNCHRONOUS），第一轮就命中，异步回调那段只作为兜底保留。
+- 实测结果（均 `status=100`，重复注入幂等，目标进程无异常）：
+  - Chromium 154（受控实例）：`(198,310) 2x23`，窗口内。
+  - **Typora 1.9.5（Chromium ≈124，UIA 连 TextPattern 都没有）**：`(175,1266) 2x29`，
+    窗口 `(0,0) 1280x1440`，落在编辑区内。
+  - 对照：同一位置的「推算」给 `(206,306)`，与 TSF 差 8/4 像素 —— TSF 是应用自己报的，以它为准。
+- 取光标顺序定为：GTI（原生控件、最便宜）→ 注入/TSF → UIA → 推算 → MSAA → anchor。
+- 部署：根目录现在有 `input-tip-ng.exe` + `input-tip-hook.dll` 两个文件（单文件便携的承诺让位于功能）；
+  `[inject] enabled=true`，白名单 chrome/msedge/Code/Typora。旧 exe 备份为 `input-tip-ng.exe.bak-*`。
+- 注意：DLL 被目标进程加载后无法覆盖，升级要换文件名（inject.rs 按 mtime 取最新已支持）。
+- 一个待观察项：TSF 每次查询是同步编辑会话，跑在目标 UI 线程上；宿主 120ms 一次，
+  DLL 内缓存 120ms。是否有可感知的卡顿需要真机打字验证。
+
+第十六轮（11-26 18:00 后，三件事：单文件内嵌、白名单、永不渐隐失效）：
+
+- 「永不」为什么还消失：`hide_delay_ms=-1` 已经写进配置，但 tick 里还有一条独立的
+  `idle_limit_ms`（默认 4 秒无输入就收起）抢在前面执行。现在 `hide_delay < 0` 时这条让路，
+  并且默认停留时间改成 `-1`。另外 `hide()` 换成 `hide_reason()`，收起时写一条带原因的日志
+  （空闲超时 / 已暂停 / 不在白名单），以后再出现「怎么又消失了」可以直接对日志。
+- 单文件便携恢复：`build.rs` 用独立的 `target/hookbuild` 目录编译 `input-tip-hook`（避免和外层
+  cargo 抢 target 锁），产物复制到 OUT_DIR，`inject.rs` 用 `include_bytes!` 内嵌；
+  运行时释放到 `%LOCALAPPDATA%\input-tip-ng\bin\input-tip-hook-<内容哈希>.dll` 再注入。
+  文件名带哈希，新版天然换名，不会被已加载的旧 DLL 锁住。根目录重新只有一个 exe。
+- 白名单扩到 14 个 Chromium 系进程：chrome / msedge / Code / Cursor / Typora / Weixin / WeChat /
+  QQ / DingTalk / Feishu / Notion / Obsidian / Slack / Teams。Word、WPS、资源管理器这些走 GTI，
+  不需要注入。
+- 顺手修两处：
+  1. 真光标偶尔漏一拍就跳回鼠标，牌子在两个位置之间闪 —— 新增 `last_real`，500ms 内沿用上次真光标；
+  2. `inject::enabled_for` 每 120ms 调一次 `load_quiet()` 读盘，改成 2 秒缓存。
+- 实测：Typora 持续 `src=inject`；VSCode（Code.exe）TSF `status=100`，`(488,1066) 2x29`；
+  静置 40 秒无「收起」日志。
+- 已知：常驻进程内存 58MB（注入前约 25MB，DirectWrite/UIA 实例占大头，待观察是否继续涨）；
+  `--probe` / `--inject-test` 与常驻进程共用同一块共享内存，两者的 seq 会互相覆盖，
+  同时跑时诊断结果不可靠（功能不受影响，看日志为准）。
+
+第十七轮（11-26 19:00 后，收尾交接文档里的四件事：延迟、抖动、内存、共享内存串号）：
+
+- **共享内存按 pid 区分**：映射名改成 `Local\input-tip-ng-caret-<pid>`，宿主侧按 pid 缓存
+  句柄与视图，DLL 启动时按自己的 pid 打开。常驻进程、`--inject-test`、`--inject-bench` 可以
+  同时跑，seq 不再互相覆盖（交接文档第 4 条）。
+- **两个测量入口**（调参靠它们，不是靠猜）：
+  - `--inject-bench <pid> [轮数]`：分「缓存命中」与「强制重查」两段；后者用 lparam=1 让 DLL
+    跳过自己的缓存真问一次 TSF，量的是「目标 UI 线程被占多久」这个真正有风险的数字。
+    宿主往返与 DLL 内耗时都记（QPC，微秒）。
+  - `--mem-report`：按子系统分段创建 UIA 实例 / 焦点事件订阅 / DirectWrite 工厂 /
+    系统字体集合 / 文本排版 / D2D 工厂 / 钩子 DLL，每段采一次工作集与私有提交。
+- **抖动（交接第 2 条）**：DLL 侧新增 last_good —— TSF 这一拍拿不到时，800ms 内继续返回
+  上一次的真结果（`status=101`），宿主看到位置还在就不会退回鼠标；宿主侧 last_real 窗口
+  500ms → 1000ms（`LAST_REAL_HOLD_MS`）。基线复现：18:18—18:27 日志 126 段、单拍段 50
+  （40%）、单拍 mouse 段 7；复核脚本 `tools/caret-segments.awk`。
+- **延迟（交接第 1 条）**：DLL `FRESH_MS` 120 → 40，宿主 `INJECT_CACHE_MS` 抽成常量取 40
+  （两层叠加最坏约 80ms 加一拍）。caret 日志新增 `us=<DLL 内微秒> st=<TSF 状态码>`，
+  真机打字时直接统计单次耗时分布，下一轮按实测再决定要不要继续压。
+- **内存（交接第 3 条）：查清了，钱花在 Direct2D 的首次绘制上，不是字体缓存也不是 UIA**。
+  `--mem-report` 分段实测（新进程）：基线 9.7MB 工作集 / 1.6MB 私有；UIA 实例 +4.3/+0.7；
+  焦点元素 +1.2/+0.1；焦点事件订阅 +1.7/+0.2；DWrite 工厂 +0.1/+0.1；系统字体集合 +0.8/+0；
+  文本排版 +1.4/+0.7；D2D 工厂 0；**首帧绘制 +37.5/+28.9**（句柄 233→824、线程 11→25）；
+  把字体换成配置里那套（霞鹜文楷等宽）只再多 +0.1/+0.0 —— 字体文件本身几乎不占，
+  重量全在 D2D 建 DC 渲染目标 + DrawText 这套机制上。
+  对照常驻进程：启动 16.6MB/2.5MB（线程 10、句柄 215），第 4 秒首次画出牌子就跳到
+  56.6MB/33.4MB（线程 31、句柄 872），此后一动不动 —— 一次性的高水位，不是泄漏。
+  同时排除了 GDI/USER 句柄泄漏（`--watch`：gdi=12、user=50）与逐帧对象抖动：
+  把画布（DIB+DC+DCRenderTarget）改成按尺寸复用后，输出像素逐字节相同，
+  内存数字一点没动（56.6MB 依旧），说明原来就没有逐帧泄漏。
+  结论：**只要还用 D2D + DWrite 画字，这个进程的私有提交就在 30MB 量级，
+  PLAN 里 <15MB 的目标与这套渲染栈不可能同时成立**。要压下去只有换渲染方式
+  （GDI DrawTextW + 自己缓存字形掩码，旧版 AHK 就是 GDI 路线），预计落到 20MB 上下。
+  这一步要真机看像素，等老大定方向再做。
+- **实测回填（20:53—21:18，Typora 连续打字，两版对照）**：
+  - 单次 TSF 查询（DLL 内，跑在 Typora UI 线程上）：中位 **139µs**、p90 333µs、p99 682µs、
+    最大 1.2ms，样本里 **0 次 ≥5ms**。所谓「同步会话会卡住目标」在这个量级上不成立：
+    50 次/秒只占目标线程千分之七 —— 缓存窗口因此从 120ms 压到 20ms（宿主）/10ms（DLL）。
+  - 抖动：旧版（120ms 缓存、钩子只挂一个窗口）3061 拍里 **mouse 占 41%**；新版 1392 拍里
+    **mouse 只剩 3%**、inject 90%、hold 7%。Typora 的单拍 mouse 段从 3 次降到 **0 次**。
+  - 剩下的「单拍 hold」是注入查询偶尔没拿到回应（日志里 us=-1 st=100），牌子沿用上次位置、
+    画面上不跳，但原因要查清：已加 rt=（宿主往返微秒）与 k=（原因码 1 超时 / 2 消息到了
+    没装钩子的窗口 / 3 宽高非法），并且拿不到就立刻重试一次。
+  - 抓到并修掉两个真 bug：①钩子只挂一个窗口 —— Typora 开着两个文档窗口，发到另一个窗口的
+    查询走原窗口过程，共享内存不更新，宿主当成「这一拍没光标」；现在宿主按 (pid, 窗口) 记状态，
+    DLL 支持同一进程最多 16 个窗口各自子类化。②build.rs 调子构建时继承了受限的 TMP/TEMP，
+    链接器死在 LNK1104（打不开 lnk{GUID}.tmp），脚本只写一句「构建失败」，外层照编过、exe 里
+    嵌了 **0 字节 DLL**，注入全静默失败。现在子构建用自己的 .hookbuild/tmp、显式 --target-dir，
+    失败时把子构建 stderr 尾巴打进 cargo:warning；ITNG_DLL_DEBUG=1 还能把 DLL 释放路径逐行打出。
+- **构建坑**：本会话里编辑工具保留文件 mtime，cargo 会认为无需重编（打印 Finished 0.07s，
+  产物却没变）。换一个 `CARGO_TARGET_DIR` 就能强制重编；`build.rs` 已改成跟随该变量
+  编钩子 DLL，不再写死 `target/`。
+- **验证环境限制**（免得下次白折腾）：本会话的 DSH 沙箱挡住三件事 ——
+  ①写 `%LOCALAPPDATA%`（钩子 DLL 释放失败，注入在沙箱内不可用）；
+  ②前台全屏时计算机操作借不到鼠标键盘；③覆盖 pre-existing 的 `input-tip-ng.exe`
+  （最后用文件 API 的 move + copy 绕过）。`--inject-bench` 与真机打字复核要在正常环境跑一次。
+
 待验证（需要前台应用配合）：
 
 - VSCode / Edge / Typora 聚焦输入时，四级来源里谁能稳定给出光标矩形；

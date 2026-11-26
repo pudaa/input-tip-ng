@@ -43,7 +43,8 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     // 抖动死区（像素）：指针在「已认下的点」附近这个范围内来回时牌子不跟，
     // 用来滤掉人手腕的细微颤动。0 = 完全跟手（会跟着抖）
     ("symbol", "jitter_px", "2"),
-    ("symbol", "hide_delay_ms", "2500"),
+    // -1 = 永不渐隐（只在光标消失或切走窗口时收起）
+    ("symbol", "hide_delay_ms", "-1"),
     // 状态切换（中↔英）的过渡时长：0 = 立即切换，30~120 之间比较自然
     ("symbol", "switch_ms", "90"),
     ("symbol", "corner", "7"),
@@ -77,9 +78,13 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("rules", "hide", ""),
     // 兼容旧配置：show 非空时按白名单处理
     ("rules", "show", ""),
+    // 坐标推算：Chromium/Electron 只给文本不给矩形时，用「光标前文本 + 字体」算位置。
+    // 拿不到光标前文本（富文本编辑器）就自动放弃，退回鼠标
+    ("caret", "estimate", "true"),
     // 注入式光标读取：默认关闭（需要签名后才建议开）
-    ("inject", "enabled", "false"),
-    ("inject", "exes", ""),
+    ("inject", "enabled", "true"),
+    // 需要注入的应用：只有 Chromium 系（自绘光标）才用得上 TSF，其余进程不必付这个成本
+    ("inject", "exes", "chrome.exe,msedge.exe,Code.exe,Cursor.exe,Typora.exe,WorkBuddy.exe,Weixin.exe,WeChat.exe,QQ.exe,DingTalk.exe,Feishu.exe,Notion.exe,Obsidian.exe,Slack.exe,Teams.exe"),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -212,7 +217,8 @@ pub struct SymbolTheme {
     pub mouse_offset_y: i32,
     /// 抖动死区（物理像素）：指针偏离已认下的目标点超过它才更新
     pub jitter_px: i32,
-    pub hide_delay_ms: u64,
+    /// 停留时长（毫秒）；-1 = 永不渐隐
+    pub hide_delay_ms: i64,
     pub corner: f32,
     pub fg: u32,
     /// 状态切换的过渡时长（毫秒），0 = 立即切换
@@ -352,7 +358,7 @@ impl AppConfig {
             mouse_offset_x: num("mouse_offset_x", 12.0) as i32,
             mouse_offset_y: num("mouse_offset_y", 12.0) as i32,
             jitter_px: num("jitter_px", 2.0).clamp(0.0, 20.0) as i32,
-            hide_delay_ms: num("hide_delay_ms", 500.0).max(0.0) as u64,
+            hide_delay_ms: num("hide_delay_ms", 2500.0).max(-1.0) as i64,
             corner: num("corner", 6.0).max(0.0),
             switch_ms: num("switch_ms", 90.0).clamp(0.0, 600.0) as u32,
             image_size: num("image_size", 24.0).clamp(8.0, 256.0),
@@ -426,6 +432,14 @@ impl AppConfig {
             .get("symbol", &format!("bg.{}", state.key()))
             .and_then(parse_color)
             .unwrap_or(0x808080)
+    }
+
+    /// 是否允许用「文本 + 字体」推算光标坐标（Chromium/Electron 的输入框）
+    pub fn caret_estimate(&self) -> bool {
+        self.ini
+            .get("caret", "estimate")
+            .map(|v| !(v.eq_ignore_ascii_case("false") || v == "0"))
+            .unwrap_or(true)
     }
 
     pub fn inject_enabled(&self) -> bool {

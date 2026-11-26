@@ -18,6 +18,7 @@ mod icon;
 mod ime;
 mod inject;
 mod log;
+mod mem;
 mod migrate;
 mod process;
 mod state;
@@ -48,8 +49,16 @@ input-tip-ng —— InputTip 的 Rust 重写版
   input-tip-ng --gen-icon <输出 ico>  生成多尺寸应用图标（16~256）
   input-tip-ng --face-test <图片路径>  检查图片/GIF 能否解码，打印尺寸与每帧时长
   input-tip-ng --diag               打印当前前台窗口的光标探测全链路诊断
+  input-tip-ng --uia-dump           摊开 UIA 文本模式的每一项能力（定位「有模式但没矩形」）
+  input-tip-ng --uia-pid <pid>      对指定进程的窗口做同样的摊开（不要求它在最前）
+  input-tip-ng --estimate-test [pid] [n] 摊开「文本+字体推算光标」的每一步（校验位置用）
+  input-tip-ng --layout-dump <页> [宽]  转储设置页布局数值（校验排版用）
   input-tip-ng --ia2-test <HWND>    对指定窗口做 IAccessible2 光标探测（不要求它在最前）
   input-tip-ng --inject-test <pid>    对指定进程验证注入式光标读取链路
+  input-tip-ng --inject-bench <pid> [轮数] 实测单次注入查询耗时（决定缓存窗口取值）
+  input-tip-ng --mem-report         按子系统分段测量本进程内存（定位 57MB 花在哪）
+  input-tip-ng --mem-loop [次数]    连打 N 次光标探测，看内存/线程/句柄涨在哪一级
+  input-tip-ng --watch <pid> [秒]   每秒采样另一进程的内存/GDI/USER/句柄（查高位来源）
   input-tip-ng --settings           打开设置窗口
   input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌（校色/校字号用）；
                                      逗号分隔多个状态可交替刷新，比如 --preview CN,EN
@@ -89,8 +98,16 @@ fn main() -> ExitCode {
         "--gen-icon" => cmd_gen_icon(args.get(1).map(String::as_str)),
         "--face-test" => cmd_face_test(args.get(1).map(String::as_str)),
         "--diag" => with_com(cmd_diag),
+        "--uia-dump" => with_com(cmd_uia_dump),
+        "--uia-pid" => with_com(cmd_uia_pid),
+        "--estimate-test" => with_com(cmd_estimate_test),
+        "--layout-dump" => cmd_layout_dump(),
         "--ia2-test" => with_com(cmd_ia2_test),
         "--inject-test" => with_com(cmd_inject_test),
+        "--inject-bench" => with_com(cmd_inject_bench),
+        "--mem-report" => with_com(cmd_mem_report),
+        "--mem-loop" => with_com(cmd_mem_loop),
+        "--watch" => with_com(cmd_watch),
         "--settings" => with_com(cmd_settings),
         "--preview" => cmd_preview(args.get(1).map(String::as_str).unwrap_or("CN")),
         "" | "--autostart" => cmd_run(cmd == "--autostart"),
@@ -371,8 +388,164 @@ fn cmd_inject_test() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_inject_bench() -> ExitCode {
+    let pid: u32 = match std::env::args().nth(2).and_then(|s| s.parse().ok()) {
+        Some(p) => p,
+        None => {
+            eprintln!("用法: input-tip-ng --inject-bench <进程 pid> [轮数]");
+            return ExitCode::from(2);
+        }
+    };
+    let rounds = std::env::args()
+        .nth(3)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(40usize)
+        .clamp(5, 500);
+    println!("{}", inject::bench(pid, rounds));
+    ExitCode::SUCCESS
+}
+
+fn cmd_watch() -> ExitCode {
+    let Some(pid) = std::env::args().nth(2).and_then(|s| s.parse::<u32>().ok()) else {
+        eprintln!("用法: input-tip-ng --watch <进程 pid> [秒数]");
+        return ExitCode::from(2);
+    };
+    let secs = std::env::args()
+        .nth(3)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(20)
+        .clamp(1, 600);
+    print!("{}", mem::watch(pid, secs));
+    ExitCode::SUCCESS
+}
+
+fn cmd_mem_loop() -> ExitCode {
+    let n = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(300)
+        .clamp(10, 20000);
+    println!("{}", mem::probe_loop(n));
+    ExitCode::SUCCESS
+}
+
+fn cmd_mem_report() -> ExitCode {
+    println!("{}", mem::report());
+    ExitCode::SUCCESS
+}
+
 fn cmd_diag() -> ExitCode {
     println!("{}", caret::diag());
+    ExitCode::SUCCESS
+}
+
+fn cmd_uia_dump() -> ExitCode {
+    // 先唤醒 Chromium 的无障碍树，再给它一点时间把树建起来
+    caret::ensure_event_handler();
+    crate::caret::wake_accessible_now();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    println!("{}", caret::uia_dump());
+    ExitCode::SUCCESS
+}
+
+/// 转储设置页布局：不画窗口，只算数值
+fn cmd_layout_dump() -> ExitCode {
+    let Some(page) = std::env::args().nth(2).and_then(|s| s.parse::<usize>().ok()) else {
+        eprintln!("用法: input-tip-ng --layout-dump <页> [宽 DIP]");
+        return ExitCode::from(2);
+    };
+    let w = std::env::args()
+        .nth(3)
+        .and_then(|s| s.parse::<f32>().ok())
+        .unwrap_or(595.0);
+    let cfg = config::AppConfig::load_quiet();
+    print!("{}", crate::ui::view::layout_dump(page, w, &cfg));
+    ExitCode::SUCCESS
+}
+
+/// 进程的可见顶层窗口
+fn top_window_of(pid: u32) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    static mut FOUND: isize = 0;
+    unsafe extern "system" fn find(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut wpid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut wpid)) };
+        // 只要可见的顶层窗口，避免抓到进程里的隐藏消息窗
+        if wpid == lparam.0 as u32 && unsafe { IsWindowVisible(hwnd).as_bool() } {
+            unsafe { FOUND = hwnd.0 as isize };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    unsafe {
+        FOUND = 0;
+        let _ = EnumWindows(Some(find), LPARAM(pid as isize));
+        let hwnd = HWND(FOUND as *mut core::ffi::c_void);
+        if hwnd.0.is_null() {
+            None
+        } else {
+            Some(hwnd)
+        }
+    }
+}
+
+/// 校验「文本推算光标」：给出元素矩形、前缀文本、量出的宽度与最终位置
+fn cmd_estimate_test() -> ExitCode {
+    let pid = std::env::args().nth(2).and_then(|s| s.parse::<u32>().ok());
+    // 第二个参数：窗口里第几个输入框（0 = 地址栏，1 = 页面里的第一个）
+    let index = std::env::args()
+        .nth(3)
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let el = match pid {
+        Some(pid) => {
+            let Some(hwnd) = top_window_of(pid) else {
+                eprintln!("pid {pid} 没有可见的顶层窗口");
+                return ExitCode::from(1);
+            };
+            crate::caret::wake_accessible_now();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            crate::caret::first_edit(hwnd, index)
+        }
+        None => {
+            crate::caret::wake_accessible_now();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            crate::caret::focused_element()
+        }
+    };
+    match el {
+        Some(el) => {
+            println!("{}", crate::caret::estimate_diag_at(&el));
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("没找到可推算的元素（不是输入框，或无障碍树没开）");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 按进程号找到它的顶层窗口，再对窗口里的第一个输入控件做 UIA 摊开
+fn cmd_uia_pid() -> ExitCode {
+    let Some(pid) = std::env::args().nth(2).and_then(|s| s.parse::<u32>().ok()) else {
+        eprintln!("用法: input-tip-ng --uia-pid <进程 pid>");
+        return ExitCode::from(2);
+    };
+    unsafe {
+        let Some(hwnd) = top_window_of(pid) else {
+            eprintln!("pid {pid} 没有顶层窗口");
+            return ExitCode::from(1);
+        };
+        println!("窗口 hwnd={}", hwnd.0 as isize);
+        crate::caret::wake_accessible_now();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        println!("{}", caret::uia_dump_at(hwnd));
+    }
     ExitCode::SUCCESS
 }
 
@@ -438,6 +611,15 @@ fn cmd_migrate(old: Option<&str>) -> ExitCode {
 }
 
 fn cmd_probe() -> ExitCode {
+    if let Some(w) = crate::caret::foreground_rect() {
+        println!(
+            "前台窗口矩形: ({},{}) {}x{}",
+            w.left,
+            w.top,
+            w.right - w.left,
+            w.bottom - w.top
+        );
+    }
     unsafe {
         let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         let proc_name = process::name(fg).unwrap_or_else(|| "<未知>".to_string());

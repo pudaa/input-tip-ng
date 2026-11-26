@@ -3,7 +3,7 @@
 //! 为什么自绘而不是原生控件：原生控件的 focus 虚线框、黑色边框、默认间距很难压住，
 //! 而且高 DPI 下控件尺寸不跟手。自绘只依赖 Direct2D / DirectWrite，与提示牌同一套渲染路径。
 
-mod view;
+pub(crate) mod view;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};

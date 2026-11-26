@@ -10,6 +10,7 @@
 //! 明确不用 AttachThreadInput + GetCaretPos：实测会干扰目标应用的输入法状态。
 
 mod anchor;
+mod estimate;
 mod gti;
 mod ia2;
 mod msaa;
@@ -27,13 +28,20 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow
 /// 跨进程查询（IA2/UIA/MSAA）每 20ms 一次太贵；缓存 80ms，
 /// 期间用上次结果（位置补间本身会把移动做平滑，不会显得卡顿）。
 const HEAVY_CACHE_MS: u128 = 80;
+/// 推算这条路要多跑几次 UIA 调用（取元素、取区间、取属性），单次约 20~40ms。
+/// 结果只在打字时变，缓存放宽到 180ms，把 CPU 压下来；打字时最多晚 0.18 秒跟上。
+const ESTIMATE_CACHE_MS: u128 = 180;
 
 thread_local! {
-    static HEAVY_CACHE: RefCell<Option<(Instant, Option<(RECT, &'static str)>)>> = const { RefCell::new(None) };
+    static HEAVY_CACHE: RefCell<Option<(Instant, u128, Option<(RECT, &'static str)>)>> =
+        const { RefCell::new(None) };
     /// 注入查询要往目标 UI 线程发同步消息，太频繁会拖慢目标应用的输入
     static INJECT_CACHE: RefCell<Option<(Instant, Option<RECT>)>> = const { RefCell::new(None) };
     /// 本次 rect() 的结果来自哪一级（日志与 --diag 用）
     static SOURCE: RefCell<&'static str> = const { RefCell::new("none") };
+    /// 上一拍注入查询的（DLL 内耗时微秒, TSF 状态码），给日志与调参用
+    static INJECT_DIAG: std::cell::Cell<(i32, i32, i32, i64)> =
+        const { std::cell::Cell::new((-1, 0, 0, -1)) };
 }
 
 /// 本次 rect() 采用的光标来源
@@ -45,18 +53,33 @@ fn record(src: &'static str) {
     SOURCE.with(|s| *s.borrow_mut() = src);
 }
 
-/// 注入查询至少间隔 120ms：SendMessageTimeout 是同步的，每 20ms 发一次会给前台应用添延迟
+/// 注入查询的最小间隔（毫秒）。SendMessageTimeout 是同步的，每拍都发会给前台应用添延迟；
+/// 但压得太低会让牌子明显滞后（TSF 的同步编辑会话跑在目标 UI 线程上）。
+/// 实测：DLL 侧单次 139µs（中位）、p99 0.93ms，远小于节拍 —— 间隔本身就是纯滞后，
+/// 所以压到与 poll_interval_ms 同量级的 20ms，最坏滞后从 240ms 降到约 30ms。
+const INJECT_CACHE_MS: u128 = 20;
+
 fn inject_cached() -> Option<RECT> {
     INJECT_CACHE.with(|slot| {
         if let Some((at, value)) = slot.borrow().as_ref() {
-            if at.elapsed().as_millis() < 120 {
+            if at.elapsed().as_millis() < INJECT_CACHE_MS {
                 return *value;
             }
         }
         let fresh = crate::inject::caret();
+        INJECT_DIAG.with(|c| {
+            let (us, status, kind) = crate::inject::last_diag();
+            c.set((us, status, kind, crate::inject::last_round_trip()));
+        });
         *slot.borrow_mut() = Some((Instant::now(), fresh));
         fresh
     })
+}
+
+/// 上一拍注入查询的（DLL 内耗时微秒, TSF 状态码, 原因码, 宿主往返微秒）
+/// 原因码：0 成功 / 1 发送超时 / 2 消息到了没装钩子的窗口 / 3 宽高非法；-1 表示没走到注入
+pub fn inject_diag() -> (i32, i32, i32, i64) {
+    INJECT_DIAG.with(|c| c.get())
 }
 
 /// 让下一拍强制重新查询（IME 组合期各接口可能返回停滞的矩形）
@@ -67,18 +90,25 @@ pub fn invalidate_cache() {
 
 fn heavy_cached() -> Option<(RECT, &'static str)> {
     HEAVY_CACHE.with(|slot| {
-        if let Some((at, value)) = slot.borrow().as_ref() {
-            if at.elapsed().as_millis() < HEAVY_CACHE_MS {
+        if let Some((at, ttl, value)) = slot.borrow().as_ref() {
+            if at.elapsed().as_millis() < *ttl {
                 return *value;
             }
         }
         // 顺序有讲究：实测 Chromium/Electron/Qt 的跨进程 IAccessibleText QI 一律
         // E_NOINTERFACE（浏览器只对 UIA3 暴露完整 TextPattern），所以 IA2 不再是主路径，
         // 只保留 --ia2-test 诊断；这里先问 UIA，再退 MSAA。
+        // 顺序：先要真矩形（Firefox、Win32 控件给得出），再退「文本 + 字体」推算
+        // （Chromium/Electron 只给文本），最后才是老控件的 MSAA 辅助对象。
         let fresh = uia::caret()
             .map(|r| (r, "uia"))
+            .or_else(|| estimate::caret().map(|r| (r, "estimate")))
             .or_else(|| msaa::caret().map(|r| (r, "msaa")));
-        *slot.borrow_mut() = Some((Instant::now(), fresh));
+        let ttl = match fresh {
+            Some((_, "estimate")) => ESTIMATE_CACHE_MS,
+            _ => HEAVY_CACHE_MS,
+        };
+        *slot.borrow_mut() = Some((Instant::now(), ttl, fresh));
         fresh
     })
 }
@@ -131,13 +161,30 @@ fn fmt_rect(r: Option<RECT>) -> String {
     }
 }
 
+/// 前台窗口矩形（排障用：核对取到的坐标是不是落在窗口内）
+pub fn foreground_rect() -> Option<RECT> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(fg, &mut rc).is_ok() {
+            Some(rc)
+        } else {
+            None
+        }
+    }
+}
+
 /// 一行摘要，--probe 使用
 pub fn probe() -> String {
     format!(
-        "gti={} | ia2={} | uia={} | msaa={} | anchor={} | 最终来源={}",
+        "gti={} | ia2={} | uia={} | estimate={} | msaa={} | anchor={} | 最终来源={}",
         fmt_rect(gti::caret().map(|(_, c)| c)),
         fmt_rect(ia2::caret()),
         fmt_rect(uia::caret()),
+        fmt_rect(estimate::caret()),
         fmt_rect(msaa::caret()),
         fmt_rect(anchor::rect()),
         rect().map(|_| source()).unwrap_or("不可用"),
@@ -147,6 +194,39 @@ pub fn probe() -> String {
 /// UIA 细节，--probe 的补充行
 pub fn uia_probe() -> String {
     uia::probe_text()
+}
+
+/// 推算细节，--estimate-test 使用
+pub fn estimate_diag_at(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> String {
+    estimate::diag_for(el)
+}
+
+/// 当前焦点元素（--estimate-test 使用）
+pub fn focused_element() -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    uia::focused()
+}
+
+/// 指定窗口里第一个 Edit（--estimate-test <pid> 使用）
+pub fn first_edit(
+    hwnd: HWND,
+    index: usize,
+) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    uia::first_edit(hwnd, index)
+}
+
+/// UIA 逐项摊开，--uia-dump 使用
+pub fn uia_dump() -> String {
+    uia::dump()
+}
+
+/// 按窗口句柄摊开 UIA 能力，--uia-pid 使用
+pub fn uia_dump_at(hwnd: HWND) -> String {
+    uia::dump_at(hwnd)
+}
+
+/// 立即唤醒一次 Chromium 无障碍树（--uia-dump 用，不走限流）
+pub fn wake_accessible_now() {
+    uia::wake_accessible()
 }
 
 /// IA2 细节，--diag 使用

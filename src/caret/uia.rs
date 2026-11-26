@@ -17,13 +17,15 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetUBound, SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomationElement, IUIAutomationFocusChangedEventHandler,
     IUIAutomationFocusChangedEventHandler_Impl, IUIAutomationTextPattern, IUIAutomationTextPattern2,
     IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, TextUnit_Line, UIA_TextPattern2Id, UIA_TextPatternId,
+    TextUnit_Character, TextUnit_Line, TextUnit_Word, TreeScope_Descendants,
+    UIA_FontNameAttributeId, UIA_FontSizeAttributeId, UIA_TextPattern2Id, UIA_TextPatternId,
 };
 
 // 每个 tick 都 CoCreateInstance 会不停创建 UIA 实例（线程数、私有内存一路涨），
@@ -32,7 +34,7 @@ thread_local! {
     static AUTO: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
 }
 
-fn automation() -> Option<IUIAutomation> {
+pub(super) fn automation() -> Option<IUIAutomation> {
     AUTO.with(|slot| {
         if slot.borrow().is_none() {
             // 必须用 CUIAutomation8（UIA3）：Chromium 的 UIA 提供者只对 UIA3 客户端
@@ -300,6 +302,301 @@ pub fn caret_trace() -> String {
         }
     }
     log
+}
+
+/// 逐项摊开文本模式的能力（`--uia-dump` 用）。
+///
+/// `--diag` 只能说「有没有包围盒」，这里把「区间里到底有多少字、展开成字符后是什么、
+/// 每一步的 HRESULT」都打出来，用来区分三种情况：无障碍树没开 / 区间是空的 / 给了区间但算不出矩形。
+pub fn dump() -> String {
+    let mut out = String::new();
+    let Some(auto) = automation() else {
+        return "UIA 实例创建失败".into();
+    };
+    let Some(el) = focused_element() else {
+        return "焦点元素不可用".into();
+    };
+    unsafe {
+        let ctype = el.CurrentControlType().map(|v| v.0).unwrap_or(-1);
+        let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+        let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+        let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+        out.push_str(&format!("焦点元素: type={ctype} class={cls:?} name={name:?} aid={aid:?}\n"));
+
+        // 树到底建起来没有：Chromium 开着无障碍树时，文档元素下会有成百上千个子节点；
+        // 只返回一个光秃秃的 Document（子节点 0 个）说明拿到的是 MSAA 桥的空壳。
+        let nodes = auto
+            .CreateTrueCondition()
+            .ok()
+            .and_then(|cond| el.FindAll(TreeScope_Descendants, &cond).ok())
+            .and_then(|found| found.Length().ok());
+        out.push_str(&format!(
+            "子树节点数: {}\n",
+            nodes.map(|n| n.to_string()).unwrap_or_else(|| "查询失败".into())
+        ));
+
+        // 树的成色：前若干个节点的类型/名字，以及其中谁带 TextPattern。
+        // 全空壳（名字一律空、类型一律 Pane）说明拿到的是 MSAA 桥；有真实名字说明树是真的。
+        if let Ok(cond) = auto.CreateTrueCondition() {
+            if let Ok(found) = el.FindAll(TreeScope_Descendants, &cond) {
+                let total = found.Length().unwrap_or(0);
+                let probe_n = total.min(400);
+                let mut with_tp = 0;
+                let mut shown = 0;
+                let mut shown_sample = 0;
+                for i in 0..probe_n {
+                    let Ok(node) = found.GetElement(i) else { continue };
+                    let t = node.CurrentControlType().map(|v| v.0).unwrap_or(-1);
+                    let n = node.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    let n: String = n.chars().take(18).collect();
+                    if shown_sample < 12 {
+                        out.push_str(&format!("  样本: type={t} name={n:?}\n"));
+                        shown_sample += 1;
+                    }
+                    let tp1 = node
+                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                        .is_ok();
+                    if tp1 {
+                        with_tp += 1;
+                        if shown < 12 {
+                            out.push_str(&format!("  带 TextPattern: type={t} name={n:?}\n"));
+                            shown += 1;
+                        }
+                    }
+                }
+                out.push_str(&format!("前 {probe_n} 个节点里带 TextPattern 的: {with_tp} 个\n"));
+            }
+        }
+
+        let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId);
+        let tp2 = el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id);
+        out.push_str(&format!("模式: TextPattern={} TextPattern2={}\n", tp.is_ok(), tp2.is_ok()));
+
+        if let Ok(tp) = &tp {
+            match tp.DocumentRange() {
+                Ok(doc) => {
+                    out.push_str(&format!("文档区间: {}\n", describe(&doc)));
+                }
+                Err(e) => out.push_str(&format!("文档区间: 失败({e})\n")),
+            }
+            match tp.GetSelection() {
+                Ok(ranges) => match ranges.Length() {
+                    Ok(len) => {
+                        out.push_str(&format!("选区数: {len}\n"));
+                        for i in 0..len {
+                            if let Ok(r) = ranges.GetElement(i) {
+                                out.push_str(&format!("  选区[{i}]: {}\n", describe(&r)));
+                                // 坐标拿不到时，退而求其次的四件套：前缀文本、字体、字号、元素矩形
+                                if let (Ok(doc), Ok(prefix)) = (tp.DocumentRange(), tp.DocumentRange()) {
+                                    let _ = prefix.MoveEndpointByRange(
+                                        TextPatternRangeEndpoint_End,
+                                        &r,
+                                        TextPatternRangeEndpoint_Start,
+                                    );
+                                    let before = prefix.GetText(-1).map(|b| b.to_string()).unwrap_or_default();
+                                    let font = r.GetAttributeValue(UIA_FontNameAttributeId).map(|v| format!("{v:?}")).unwrap_or_default();
+                                    let size = r.GetAttributeValue(UIA_FontSizeAttributeId).map(|v| format!("{v:?}")).unwrap_or_default();
+                                    let _ = doc;
+                                    out.push_str(&format!("    前缀={before:?} 字体={font} 字号={size}\n"));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => out.push_str(&format!("选区数: 失败({e})\n")),
+                },
+                Err(e) => out.push_str(&format!("选区: 失败({e})\n")),
+            }
+        }
+
+        if let Ok(tp2) = &tp2 {
+            let mut active = windows::core::BOOL(0);
+            match tp2.GetCaretRange(&mut active) {
+                Ok(range) => {
+                    out.push_str(&format!(
+                        "caret 区间: isActive={} {}\n",
+                        active.as_bool(),
+                        describe(&range)
+                    ));
+                }
+                Err(e) => out.push_str(&format!("caret 区间: 失败({e})\n")),
+            }
+        }
+
+        // 方案 B：不走 ExpandToEnclosingUnit，直接把选区末端按字符推一格再取矩形。
+        // 有些提供者（Chromium 的 Views 控件）实现了移动接口却没实现展开接口。
+        if let Ok(tp) = &tp {
+            if let Ok(ranges) = tp.GetSelection() {
+                if let Ok(r) = ranges.GetElement(0) {
+                    let moved =
+                        r.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1);
+                    let t = r.GetText(-1).map(|b| b.to_string()).unwrap_or_default();
+                    let t: String = t.chars().take(10).collect();
+                    out.push_str(&format!(
+                        "方案B(末端推一格): move={moved:?} 文本={t:?} {}\n",
+                        rects_detail(&r)
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 当前焦点元素（--estimate-test 用）
+pub fn focused() -> Option<IUIAutomationElement> {
+    focused_element()
+}
+
+/// 窗口里的第一个 Edit 元素（--estimate-test <pid> 用）
+pub fn first_edit(hwnd: windows::Win32::Foundation::HWND, index: usize) -> Option<IUIAutomationElement> {
+    use windows::Win32::UI::Accessibility::{UIA_ControlTypePropertyId, UIA_EditControlTypeId};
+    let auto = automation()?;
+    unsafe {
+        let root = auto.ElementFromHandle(hwnd).ok()?;
+        let value = windows::Win32::System::Variant::VARIANT::from(UIA_EditControlTypeId.0);
+        let cond = auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &value).ok()?;
+        let found = root.FindAll(TreeScope_Descendants, &cond).ok()?;
+        found.GetElement(index as i32).ok()
+    }
+}
+
+/// 按窗口句柄查（`--uia-pid` 用）：不要求它在最前，也不依赖焦点。
+///
+/// 用来做 A/B 对照——同一个页面，一次普通模式、一次强制完整无障碍模式，
+/// 看包围盒到底是有还是没有。
+pub fn dump_at(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::Accessibility::{
+        UIA_ControlTypePropertyId, UIA_EditControlTypeId,
+    };
+    let mut out = String::new();
+    let Some(auto) = automation() else {
+        return "UIA 实例创建失败".into();
+    };
+    unsafe {
+        let root = match auto.ElementFromHandle(hwnd) {
+            Ok(e) => e,
+            Err(e) => return format!("ElementFromHandle 失败({e})"),
+        };
+        let nodes = auto
+            .CreateTrueCondition()
+            .ok()
+            .and_then(|c| root.FindAll(TreeScope_Descendants, &c).ok())
+            .and_then(|f| f.Length().ok())
+            .unwrap_or(0);
+        out.push_str(&format!("窗口子树节点数: {nodes}\n"));
+
+        let value = windows::Win32::System::Variant::VARIANT::from(UIA_EditControlTypeId.0);
+        let Ok(cond) = auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &value) else {
+            return out + "创建条件失败";
+        };
+        let Ok(edits) = root.FindAll(TreeScope_Descendants, &cond) else {
+            return out + "遍历 Edit 失败";
+        };
+        let total = edits.Length().unwrap_or(0);
+        out.push_str(&format!("Edit 元素数: {total}\n"));
+        for i in 0..total.min(5) {
+            let Ok(el) = edits.GetElement(i) else { continue };
+            let name = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+            let rect = el.CurrentBoundingRectangle();
+            out.push_str(&format!(
+                "[{i}] name={name:?} 矩形={:?}\n",
+                rect.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top))
+            ));
+            let tp = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId);
+            let tp2 = el.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id);
+            out.push_str(&format!(
+                "    TextPattern={} TextPattern2={}\n",
+                tp.is_ok(),
+                tp2.is_ok()
+            ));
+            if let Ok(tp) = &tp {
+                if let Ok(ranges) = tp.GetSelection() {
+                    let n = ranges.Length().unwrap_or(0);
+                    for j in 0..n.min(1) {
+                        if let Ok(r) = ranges.GetElement(j) {
+                            // 矩形拿不到时，字符索引还能不能拿到？这决定有没有更精细的兜底
+                            if let (Ok(doc), Ok(prefix)) = (tp.DocumentRange(), tp.DocumentRange()) {
+                                let idx = r.CompareEndpoints(
+                                    TextPatternRangeEndpoint_Start,
+                                    &doc,
+                                    TextPatternRangeEndpoint_Start,
+                                );
+                                let _ = prefix.MoveEndpointByRange(
+                                    TextPatternRangeEndpoint_End,
+                                    &r,
+                                    TextPatternRangeEndpoint_Start,
+                                );
+                                let before = prefix
+                                    .GetText(-1)
+                                    .map(|b| b.to_string())
+                                    .unwrap_or_default();
+                                let font = r
+                                    .GetAttributeValue(UIA_FontNameAttributeId)
+                                    .map(|v| format!("{v:?}"))
+                                    .unwrap_or_default();
+                                let size = r
+                                    .GetAttributeValue(UIA_FontSizeAttributeId)
+                                    .map(|v| format!("{v:?}"))
+                                    .unwrap_or_default();
+                                out.push_str(&format!(
+                                    "    光标索引={idx:?} 前缀={before:?} 字体={font} 字号={size}\n"
+                                ));
+                            }
+                            out.push_str(&format!("    选区[{j}]: {}\n", describe(&r)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 一个文本区间的文本长度、内容预览，以及按各文本单位展开后的包围盒个数
+unsafe fn describe(range: &IUIAutomationTextRange) -> String {
+    unsafe {
+        let text = range.GetText(-1).map(|b| b.to_string()).unwrap_or_default();
+        let preview: String = text.chars().take(20).collect();
+        let mut s = format!("{}字 {preview:?}", text.chars().count());
+        for (label, unit) in [
+            ("char", TextUnit_Character),
+            ("word", TextUnit_Word),
+            ("line", TextUnit_Line),
+        ] {
+            let hr = range.ExpandToEnclosingUnit(unit);
+            let after = range.GetText(-1).map(|b| b.to_string()).unwrap_or_default();
+            s.push_str(&format!(
+                " | {label} hr={hr:?} 文本={}字 {}",
+                after.chars().count(),
+                rects_detail(range)
+            ));
+        }
+        s
+    }
+}
+
+/// 包围盒原始返回值的细节：SAFEARRAY 维度、上下界、首个矩形。
+/// `Err` 与「空数组」要分开看——前者是提供者拒答，后者是有答但没内容。
+unsafe fn rects_detail(range: &IUIAutomationTextRange) -> String {
+    unsafe {
+        match range.GetBoundingRectangles() {
+            Ok(sa) if !sa.is_null() => {
+                let dim = SafeArrayGetDim(sa);
+                let lb = match SafeArrayGetLBound(sa, 0) {
+                    Ok(v) => v.to_string(),
+                    Err(e) => format!("err({e})"),
+                };
+                let ub = match SafeArrayGetUBound(sa, 0) {
+                    Ok(v) => v.to_string(),
+                    Err(e) => format!("err({e})"),
+                };
+                let first = first_rect(sa);
+                format!("数组[dim={dim} lb={lb} ub={ub}] 首rect={first:?}")
+            }
+            Ok(_) => "null 数组".into(),
+            Err(e) => format!("Err({e})"),
+        }
+    }
 }
 
 /// 焦点元素的类型与包围盒（锚点与诊断用，保留给后续按窗口覆盖表）

@@ -9,6 +9,8 @@ license = "AGPL-3.0-only"
 crate-type = ["cdylib"]
 
 [dependencies]
+# #[implement] 宏生成代码里按 extern crate 名引用 windows_core，必须显式依赖
+windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
@@ -19,4 +21,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_Ime",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_Performance",
+    "Win32_UI_TextServices",
 ] }

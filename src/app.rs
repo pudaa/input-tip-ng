@@ -35,6 +35,13 @@ const ANIM_INTERVAL_MS: u32 = 6;
 /// 拖动时 tween 常常一拍有一拍无，节拍会来回抖，反而更卡。
 const ANIM_COOLDOWN_MS: u64 = 400;
 
+/// 真光标漏拍时沿用上次位置的窗口（毫秒）。
+///
+/// 原来是 500ms，日志里仍有大量单拍段（113 段里 48 段只有一拍），牌子在光标和鼠标
+/// 之间来回跳。现在两层配合：DLL 侧先扛 800ms 的短缺口，超过之后宿主这层再顶 1 秒。
+/// 窗口不能无限长 —— 光标真的走了（切窗口、点别处）要能及时退回鼠标。
+const LAST_REAL_HOLD_MS: u128 = 1000;
+
 /// Windows 默认的定时器粒度是 15.6ms，等待超时也会被它拖住；只在动画期间把粒度
 /// 抬到 1ms（timeBeginPeriod），停下就还回去 —— 常驻工具不该一直占着高精度定时器。
 fn set_timer_resolution(high: bool) {
@@ -68,6 +75,9 @@ struct Runtime {
     last_tip_state: &'static str,
     last_state: Option<InputState>,
     last_caret: Option<RECT>,
+    /// 最近一次「真光标」的位置与时间：TSF/UIA 偶尔漏一拍时沿用它，
+    /// 避免牌子在光标和指针之间来回跳
+    last_real: Option<(RECT, std::time::Instant)>,
     last_show: Option<Instant>,
     /// 只在用户真的在输入时显示（点一下窗口不算）
     idle_limit_ms: u32,
@@ -77,6 +87,8 @@ struct Runtime {
     pending_state: Option<(InputState, Instant)>,
     /// 诊断日志限流
     log_at: Option<Instant>,
+    /// 内存日志限流（每 10 秒一行，长期观察有没有缓慢增长）
+    mem_at: Option<Instant>,
     /// 上一次光标位置变化的时间（用于判断 UIA 是否给了停滞的坐标）
     last_move: Option<Instant>,
     /// 位置补间：起止点与开始时间
@@ -194,6 +206,14 @@ fn hide(rt: &mut Runtime) {
     rt.last_show = None;
 }
 
+/// 带原因的收起：只在「本来显示着」时记一条，方便事后对账「为什么它消失了」
+fn hide_reason(rt: &mut Runtime, why: &str) {
+    if rt.last_show.is_some() {
+        log::write("app", "debug", &format!("收起文字牌：{why}"));
+    }
+    hide(rt);
+}
+
 fn config_text() -> Option<String> {
     std::fs::read_to_string(crate::log::root_dir().join("config.ini")).ok()
 }
@@ -275,20 +295,25 @@ fn tick() {
         rt.fast_until = Some(now_tick + std::time::Duration::from_millis(ANIM_COOLDOWN_MS));
     }
 
-    // 用户静止超过 idle_limit_ms 就收起提示：点开窗口不该冒出来
-    if idle_ms() > rt.idle_limit_ms {
-        hide(rt);
+    // 用户静止超过 idle_limit_ms 就收起提示：点开窗口不该冒出来。
+    // 但「永不停留时间」（hide_delay_ms < 0）时这条必须让路 —— 否则设了永不，
+    // 牌子还是会在停止输入几秒后消失，等于白设。
+    let never_hide = rt.theme.hide_delay_ms < 0;
+    if !never_hide && idle_ms() > rt.idle_limit_ms {
+        hide_reason(rt, "空闲超时");
         rt.last_state = None;
         rt.last_caret = None;
+        rt.last_real = None;
         return;
     }
 
     if !rt.theme.enabled || PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
-        hide(rt);
+        hide_reason(rt, "已暂停或关闭提示");
         // 清掉「已经显示过什么」的记忆：恢复后哪怕状态没变也要重新画一次
         rt.last_state = None;
         rt.last_caret = None;
         rt.last_drawn = None;
+        rt.last_real = None;
         return;
     }
 
@@ -314,9 +339,10 @@ fn tick() {
         true
     };
     if !allowed {
-        hide(rt);
+        hide_reason(rt, "不在白名单");
         rt.last_state = None;
         rt.last_caret = None;
+        rt.last_real = None;
         return;
     }
 
@@ -358,9 +384,32 @@ fn tick() {
     } else {
         rt.probe_cache.unwrap_or((None, "none"))
     };
+    // 真光标偶尔会漏一拍（滚动、焦点切换、目标进程忙），这时先沿用 LAST_REAL_HOLD_MS
+    // 内的旧位置。不加这层的话，auto 模式会立刻改用鼠标，牌子在两个位置之间来回跳，
+    // 比不跟还难受。
+    let (mut real_caret, mut real_source) = (real_caret, real_source);
+    let mut held = false;
+    if real_caret.is_none() {
+        if let Some((r, at)) = rt.last_real {
+            if now_probe.duration_since(at).as_millis() < LAST_REAL_HOLD_MS {
+                real_caret = Some(r);
+                real_source = "hold";
+                held = true;
+            }
+        }
+    }
+    if let Some(r) = real_caret {
+        if !held {
+            rt.last_real = Some((r, now_probe));
+        }
+    }
+
     let use_mouse = match follow {
         FollowMode::Mouse => true,
-        FollowMode::Auto => !matches!(real_source, "gti" | "inject" | "uia" | "msaa"),
+        // estimate 也算真光标：它是按文本推算出来的插入点，不是控件边缘
+        FollowMode::Auto => {
+            !matches!(real_source, "gti" | "inject" | "uia" | "estimate" | "msaa" | "hold")
+        }
         FollowMode::Caret => false,
     };
     let caret_rect = if use_mouse {
@@ -376,6 +425,7 @@ fn tick() {
             hide(rt);
             rt.last_state = None;
             rt.last_caret = None;
+            rt.last_real = None;
             // 用户在输入却拿不到光标：限流记一次诊断，方便事后定位是哪个程序不给
             let now = Instant::now();
             if rt.last_miss.map(|t| now.duration_since(t).as_secs() >= 5).unwrap_or(true) {
@@ -400,19 +450,36 @@ fn tick() {
 
     // 诊断：输入中定期记录 状态+光标，用于分析「中文不跟随」这类问题
     let now = Instant::now();
+    // 内存：常驻进程每 10 秒记一行，用来判断「57MB 是基线还是慢慢涨」
+    if rt.mem_at.map(|t| now.duration_since(t).as_secs() >= 10).unwrap_or(true) {
+        rt.mem_at = Some(now);
+        log::write("perf", "info", &crate::mem::brief(true));
+    }
     if rt.log_at.map(|t| now.duration_since(t).as_millis() >= 300).unwrap_or(true) {
         rt.log_at = Some(now);
         log::write(
             "caret",
             "debug",
             &format!(
-                "state={} caret=({},{}) {}x{} src={} proc={proc_name}",
+                "state={} caret=({},{}) {}x{} src={} proc={proc_name} us={} st={} rt={} k={}",
                 state.key(),
                 caret_rect.left,
                 caret_rect.top,
                 caret_rect.right - caret_rect.left,
                 caret_rect.bottom - caret_rect.top,
-                if use_mouse { "mouse" } else { crate::caret::source() }
+                if use_mouse {
+                    "mouse"
+                } else if held {
+                    "hold"
+                } else {
+                    crate::caret::source()
+                },
+                // 注入这条路在目标 UI 线程上花掉的微秒数与 TSF 状态码：
+                // 调 INJECT_CACHE_MS / FRESH_MS 就看这两个数（-1 = 这一拍没走注入）
+                caret::inject_diag().0,
+                caret::inject_diag().1,
+                caret::inject_diag().3,
+                caret::inject_diag().2
             ),
         );
     }
@@ -568,7 +635,9 @@ fn tick() {
             }
         }
     } else if let Some(shown_at) = rt.last_show {
-        if now.duration_since(shown_at).as_millis() as u64 >= rt.theme.hide_delay_ms {
+        // hide_delay_ms < 0 表示永不渐隐：只在光标消失或切走窗口时收起
+        let delay = rt.theme.hide_delay_ms;
+        if delay >= 0 && now.duration_since(shown_at).as_millis() as i64 >= delay {
             let _ = symbol::begin_hide(hwnd_of(rt));
             rt.last_show = None;
         }
@@ -819,10 +888,12 @@ pub fn run(autostarted: bool) -> i32 {
                 last_tip_state: "",
                 last_state: None,
                 last_caret: None,
+                last_real: None,
                 last_show: None,
                 last_miss: None,
                 pending_state: None,
                 log_at: None,
+            mem_at: None,
                 last_move: None,
                 tween: None,
                 anchor: None,

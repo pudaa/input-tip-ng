@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
     HGDIOBJ, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -77,6 +77,123 @@ struct Ctx {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     format: Option<TextFormatCache>,
+    /// 复用的绘制画布：尺寸不变就一直用它
+    canvas: Option<Canvas>,
+}
+
+/// 复用的画布：DIB 像素 + 内存 DC + Direct2D 的 DC 渲染目标。
+///
+/// 这三个对象原来每帧都新建一次。D2D 建 DC 渲染目标会连带准备设备上下文与内部表面，
+/// 高频重画时内存和句柄一路往上抬（实测常驻进程从 16.6MB 抬到 57.5MB 后稳定），
+/// 而尺寸只跟牌子大小、DPI 有关，根本不需要每帧重建。
+struct Canvas {
+    width: i32,
+    height: i32,
+    dpi: u32,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut core::ffi::c_void,
+    target: Option<ID2D1DCRenderTarget>,
+    rt: ID2D1RenderTarget,
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            // 渲染目标内部还指着这块 DC，先放掉它再收 DC 与位图
+            let _ = self.target.take();
+            SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
+impl Canvas {
+    fn new(factory: &ID2D1Factory, width: i32, height: i32, dpi: u32) -> Option<Canvas> {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(None);
+            if mem_dc.0.is_null() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0 as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let bitmap: HBITMAP =
+                match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        let _ = DeleteDC(mem_dc);
+                        return None;
+                    }
+                };
+            let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi as f32,
+                dpiY: dpi as f32,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+            let target = match factory.CreateDCRenderTarget(&props) {
+                Ok(t) => t,
+                Err(_) => {
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    let _ = DeleteDC(mem_dc);
+                    return None;
+                }
+            };
+            let rt = match target.cast::<ID2D1RenderTarget>() {
+                Ok(v) => v,
+                Err(_) => {
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                    let _ = DeleteDC(mem_dc);
+                    return None;
+                }
+            };
+            Some(Canvas {
+                width,
+                height,
+                dpi,
+                mem_dc,
+                bitmap,
+                old,
+                bits,
+                target: Some(target),
+                rt,
+            })
+        }
+    }
+
+    /// 每一帧都要重新绑定：像素内容会变，DC 不变
+    fn bind(&mut self, bounds: &RECT) -> Option<()> {
+        unsafe {
+            self.target.as_ref()?.BindDC(self.mem_dc, bounds).ok()?;
+        }
+        Some(())
+    }
+
+    fn target(&self) -> &ID2D1RenderTarget {
+        &self.rt
+    }
 }
 
 struct TextFormatCache {
@@ -200,7 +317,7 @@ fn with_ctx<T>(f: impl FnOnce(&mut Ctx) -> T) -> Option<T> {
                         return None;
                     }
                 };
-                *slot = Some(Ctx { d2d, dwrite, format: None });
+                *slot = Some(Ctx { d2d, dwrite, format: None, canvas: None });
             }
         }
         slot.as_mut().map(f)
@@ -610,66 +727,20 @@ pub fn show(
             // 圆角：不超过高度的 1/4，避免小尺寸下变成胶囊/椭圆
             let radius_dip = corner.clamp(0.0, h_dip * 0.25).max(1.0);
 
-            let mem_dc = CreateCompatibleDC(None);
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w_px,
-                    biHeight: -h_px,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0 as u32,
-                    ..Default::default()
-                },
-                ..Default::default()
+            // 画布（DIB + 内存 DC + D2D 渲染目标）按尺寸复用：之前每帧新建一套，
+            // 鼠标模式与动画时 100+ 帧每秒，常驻内存的高水位就出在这里
+            let d2d = ctx.d2d.clone();
+            let need_new = match ctx.canvas.as_ref() {
+                Some(c) => c.width != w_px || c.height != h_px || c.dpi != dpi,
+                None => true,
             };
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bitmap: HBITMAP =
-                match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        let _ = DeleteDC(mem_dc);
-                        return None;
-                    }
-                };
-            let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
-
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: dpi as f32,
-                dpiY: dpi as f32,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let target: ID2D1DCRenderTarget = match ctx.d2d.CreateDCRenderTarget(&props) {
-                Ok(t) => t,
-                Err(_) => {
-                    SelectObject(mem_dc, old);
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                    let _ = DeleteDC(mem_dc);
-                    return None;
-                }
-            };
-            let bounds = RECT { left: 0, top: 0, right: w_px, bottom: h_px };
-            if target.BindDC(mem_dc, &bounds).is_err() {
-                SelectObject(mem_dc, old);
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                let _ = DeleteDC(mem_dc);
-                return None;
+            if need_new {
+                ctx.canvas = Canvas::new(&d2d, w_px, h_px, dpi);
             }
-            let rt: ID2D1RenderTarget = match target.cast() {
-                Ok(v) => v,
-                Err(_) => {
-                    SelectObject(mem_dc, old);
-                    let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                    let _ = DeleteDC(mem_dc);
-                    return None;
-                }
-            };
+            let canvas = ctx.canvas.as_mut()?;
+            let bounds = RECT { left: 0, top: 0, right: w_px, bottom: h_px };
+            canvas.bind(&bounds)?;
+            let rt = canvas.target();
 
             rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             rt.BeginDraw();
@@ -720,6 +791,7 @@ pub fn show(
             };
 
             let mut pixels = vec![0u8; (w_px * h_px * 4) as usize];
+            let bits = canvas.bits;
             if !bits.is_null() {
                 std::ptr::copy_nonoverlapping(
                     bits as *const u8,
@@ -730,10 +802,6 @@ pub fn show(
             if let Ok(path) = std::env::var("ITNG_PREVIEW_DUMP") {
                 dump_bmp(std::path::Path::new(&path), &pixels, w_px, h_px);
             }
-
-            SelectObject(mem_dc, old);
-            let _ = DeleteObject(HGDIOBJ(bitmap.0));
-            let _ = DeleteDC(mem_dc);
 
             // 配置里的 opacity 是 0-100 的百分比，这里先换成 0-255 的绝对 alpha，
             // 淡入淡出时再乘动画系数（之前直接按百分比当 alpha 用，导致整块半透明、像蒙了层玻璃）

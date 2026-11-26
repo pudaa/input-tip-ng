@@ -6,6 +6,9 @@
 //! 把光标矩形写进共享内存，宿主读走即可。
 //!
 //! 只读光标位置，不改变目标进程的任何业务状态。
+//!
+//! 取光标的顺序：TSF（Chromium/Electron 唯一给得出光标的地方）→ GTI/GetCaretPos
+//! （原生控件）→ 输入法组合窗口（组字期间的近似）。
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -24,6 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GetCaretPos, GetGUIThreadInfo, GUITHREADINFO, GWLP_WNDPROC, SetWindowLongPtrW,
 };
 
+mod tsf;
+
 /// 宿主的查询消息号
 pub const HOOK_QUERY_MSG: u32 = 0x8000 + 0x51;
 
@@ -36,12 +41,25 @@ pub struct CaretShared {
     pub top: i32,
     pub width: i32,
     pub height: i32,
+    /// TSF 那条路走到哪一步（0 未尝试 / 100 成功 / 101 沿用上次结果，其余见 tsf.rs）
+    pub status: i32,
+    /// 该步骤的 HRESULT，排查用
+    pub hr: i32,
+    /// 这一次查询在目标 UI 线程上花掉的微秒数（QPC 量；卡不卡目标应用看这个数）
+    pub us: i32,
+    /// TSF 结果的时间戳（GetTickCount），宿主据此判断这一拍是不是真重查过
+    pub stamp: u32,
 }
 
 static mut VIEW: *mut CaretShared = std::ptr::null_mut();
-static mut OLD_PROC: isize = 0;
-static mut TARGET: isize = 0;
+/// 已子类化的窗口与原窗口过程。一个进程可能有多个顶层窗口（Typora 开两个文档就是），
+/// 每个都得挂上，否则发到没挂钩子的窗口的查询不会被处理，宿主会当成「这一拍没有光标」。
+const MAX_TARGETS: usize = 16;
+static mut TARGETS: [(isize, isize); MAX_TARGETS] = [(0, 0); MAX_TARGETS];
+static mut NTARGETS: usize = 0;
 static READY: AtomicIsize = AtomicIsize::new(0);
+/// 高精度计数器的频率（第一次用到时读一次）
+static FREQ: AtomicIsize = AtomicIsize::new(0);
 static CALLS: AtomicIsize = AtomicIsize::new(0);
 
 fn shared() -> Option<&'static mut CaretShared> {
@@ -49,7 +67,12 @@ fn shared() -> Option<&'static mut CaretShared> {
         if !VIEW.is_null() {
             return Some(&mut *VIEW);
         }
-        let name = windows::core::HSTRING::from("Local\\input-tip-ng-caret");
+        // 映射名按目标进程 pid 区分：常驻进程、--inject-test、--inject-bench 各用各的一块。
+        // 之前全局唯一，谁后写谁覆盖 seq，同时跑诊断就会串号（交接文档第 4 条）。
+        let name = windows::core::HSTRING::from(format!(
+            "Local\\input-tip-ng-caret-{}",
+            windows::Win32::System::Threading::GetCurrentProcessId()
+        ));
         let mut view: *mut CaretShared = std::ptr::null_mut();
         if let Ok(handle) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, &name) {
             let p = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, 0);
@@ -119,7 +142,13 @@ unsafe fn ime_composition_caret() -> Option<(i32, i32, i32)> {
 /// 先问 GetGUIThreadInfo：它给 hwndCaret + 客户区矩形，不依赖 GetFocus
 /// （Chromium/Electron 的焦点在渲染子窗口上，GetFocus 经常为空，之前就是被这条挡掉的）；
 /// 再退回 GetCaretPos，最后用 GetFocus 换算。
-unsafe fn caret_screen() -> Option<(i32, i32, i32)> {
+unsafe fn caret_screen(force: bool) -> Option<(i32, i32, i32)> {
+    // TSF 排第一：Chromium/Electron 的渲染光标只有它拿得到。
+    // 它给的是「文本插入点外框」，比 GetCaretPos 那套可靠得多。
+    let tsf_hit = if force { tsf::caret_force() } else { tsf::caret() };
+    if let Some(v) = tsf_hit {
+        return Some(v);
+    }
     unsafe {
         let mut gti = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -175,32 +204,83 @@ unsafe fn caret_screen() -> Option<(i32, i32, i32)> {
     }
 }
 
+/// 高精度计时（微秒）：量一次查询在目标 UI 线程上占用了多久
+fn now_us() -> i64 {
+    unsafe {
+        let mut freq = FREQ.load(Ordering::Relaxed) as i64;
+        if freq == 0 {
+            let mut f = 0i64;
+            let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f);
+            freq = f.max(1);
+            FREQ.store(freq as isize, Ordering::Relaxed);
+        }
+        let mut c = 0i64;
+        let _ = windows::Win32::System::Performance::QueryPerformanceCounter(&mut c);
+        c.saturating_mul(1_000_000) / freq
+    }
+}
+
 unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == HOOK_QUERY_MSG {
         CALLS.fetch_add(1, Ordering::SeqCst);
         let seq = wparam.0 as u32;
+        // lparam = 1：跳过 DLL 内缓存、强制重查一次（--inject-bench 量真实耗时用）
+        let force = lparam.0 == 1;
         if let Some(shared) = shared() {
             shared.seq = seq;
             shared.width = -1; // 先标记「回调跑到了」
             shared.left = 0;
             shared.top = 0;
             shared.height = 0;
-            if let Some((x, y, height)) = caret_screen() {
+            let t0 = now_us();
+            if let Some((x, y, height)) = unsafe { caret_screen(force) } {
                 shared.left = x;
                 shared.top = y;
                 shared.width = 2;
                 shared.height = height;
             }
+            shared.us = (now_us() - t0).min(i32::MAX as i64) as i32;
+            let (status, hr) = tsf::status();
+            shared.status = status;
+            shared.hr = hr;
+            shared.stamp = tsf::stamp();
         }
         return LRESULT(1);
     }
     unsafe {
-        let old = std::mem::transmute::<isize, windows::Win32::UI::WindowsAndMessaging::WNDPROC>(OLD_PROC);
+        let old = old_proc_of(hwnd);
+        if old == 0 {
+            return windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let old = std::mem::transmute::<isize, windows::Win32::UI::WindowsAndMessaging::WNDPROC>(old);
         CallWindowProcW(old, hwnd, msg, wparam, lparam)
     }
 }
 
-/// 宿主注入后调用：子类化目标窗口
+/// 取某个已子类化窗口的原窗口过程；没登记过返回 0
+fn old_proc_of(hwnd: HWND) -> isize {
+    unsafe {
+        for i in 0..NTARGETS {
+            if TARGETS[i].0 == hwnd.0 as isize {
+                return TARGETS[i].1;
+            }
+        }
+        0
+    }
+}
+
+fn already_targeted(hwnd_value: isize) -> bool {
+    unsafe {
+        for i in 0..NTARGETS {
+            if TARGETS[i].0 == hwnd_value {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// 宿主注入后调用：子类化目标窗口（同一进程的每个顶层窗口各调一次）
 #[unsafe(no_mangle)]
 pub extern "system" fn ITNGStart(hwnd_value: usize) -> i32 {
     unsafe {
@@ -212,16 +292,19 @@ pub extern "system" fn ITNGStart(hwnd_value: usize) -> i32 {
         if hwnd.0.is_null() {
             return -1;
         }
-        // 已经子类化过就别再来一次（否则 OLD_PROC 指向自己，普通消息会无限递归）
-        if OLD_PROC != 0 && TARGET == hwnd_value as isize {
+        // 已经子类化过就别再来一次（否则原窗口过程指向自己，普通消息会无限递归）
+        if already_targeted(hwnd_value as isize) {
             return 0;
         }
-        TARGET = hwnd_value as isize;
+        if NTARGETS >= MAX_TARGETS {
+            return -3;
+        }
         let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as usize as isize);
         if old == 0 {
             return -2;
         }
-        OLD_PROC = old;
+        TARGETS[NTARGETS] = (hwnd_value as isize, old);
+        NTARGETS += 1;
         READY.store(1, Ordering::SeqCst);
         0
     }
@@ -230,12 +313,14 @@ pub extern "system" fn ITNGStart(hwnd_value: usize) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "system" fn ITNGStop() -> i32 {
     unsafe {
-        if TARGET != 0 && OLD_PROC != 0 {
-            let hwnd = HWND(TARGET as *mut c_void);
-            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, OLD_PROC);
-            OLD_PROC = 0;
-            TARGET = 0;
+        for i in 0..NTARGETS {
+            let (hwnd, old) = TARGETS[i];
+            if hwnd != 0 && old != 0 {
+                let _ = SetWindowLongPtrW(HWND(hwnd as *mut c_void), GWLP_WNDPROC, old);
+            }
+            TARGETS[i] = (0, 0);
         }
+        NTARGETS = 0;
         0
     }
 }

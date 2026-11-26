@@ -68,6 +68,9 @@ enum Action {
 
 const FOLLOW_OPTIONS: &[(&str, &str)] = &[("auto", "自动"), ("caret", "光标"), ("mouse", "鼠标")];
 const SKIN_OPTIONS: &[(&str, &str)] = &[("text", "文字"), ("image", "图片")];
+/// 停留时间：-1 = 永不渐隐
+const HIDE_OPTIONS: &[(&str, &str)] =
+    &[("-1", "永不"), ("1000", "1s"), ("2500", "2.5s"), ("4000", "4s"), ("6000", "6s")];
 
 #[derive(Clone)]
 struct Item {
@@ -182,9 +185,11 @@ fn page_items(page: usize, cfg: &AppConfig) -> Vec<Row> {
             ("symbol", "mouse_offset_x", "鼠标右缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
             ("symbol", "mouse_offset_y", "鼠标下缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
             ("symbol", "jitter_px", "抖动死区（像素）", Kind::Slider { min: 0.0, max: 6.0 }),
-            ("symbol", "hide_delay_ms", "停留时间（ms）", Kind::Slider { min: 500.0, max: 6000.0 }),
+            ("symbol", "hide_delay_ms", "停留时间", Kind::Choice { options: HIDE_OPTIONS }),
         ],
+        // 规则：怎么拿到光标（推算 / 注入）+ 几个行动按钮
         _ => vec![
+            ("caret", "estimate", "网页输入框推算光标", Kind::Toggle),
             ("inject", "enabled", "注入式读取光标", Kind::Toggle),
             ("", "", "配置文件 config.ini", Kind::Button { action: Action::OpenConfig, text: "打开" }),
             ("", "", "日志目录", Kind::Button { action: Action::OpenLogs, text: "打开" }),
@@ -226,6 +231,45 @@ fn layout(page: usize, w_dip: f32, cfg: &AppConfig) -> Vec<Item> {
         });
     }
     items
+}
+
+/// 诊断：把某一页的布局数值摊开（不画窗口），用来核对分段是否顶到标签、行是否出界
+pub fn layout_dump(page: usize, w_dip: f32, cfg: &AppConfig) -> String {
+    let mut out = format!("页={page} 宽={w_dip:.0} DIP 行高={ROW_H}\n");
+    for item in layout(page, w_dip, cfg) {
+        if matches!(item.kind, Kind::Nav(_)) {
+            continue;
+        }
+        let r = rect_f(&item.rect);
+        let kind = match item.kind {
+            Kind::Toggle => "开关",
+            Kind::Slider { .. } => "滑块",
+            Kind::Choice { .. } => "分段",
+            Kind::Swatches => "色块",
+            Kind::Button { .. } => "按钮",
+            Kind::Nav(_) => "导航",
+        };
+        let value = if item.key.is_empty() {
+            String::new()
+        } else {
+            cfg.ini.get(item.section, item.key).unwrap_or("").to_string()
+        };
+        out.push_str(&format!(
+            "{kind} 「{}」x={:.0}..{:.0} y={:.0}..{:.0} 当前值={value:?}\n",
+            item.label, r.left, r.right, r.top, r.bottom
+        ));
+        if let Kind::Choice { options } = item.kind {
+            let segs = choice_rects(r, options.len());
+            let first = segs.first().map(|s| s.left).unwrap_or(0.0);
+            let last = segs.last().map(|s| s.right).unwrap_or(0.0);
+            out.push_str(&format!(
+                "    分段 {} 段：x={first:.0}..{last:.0} 标签右侧余量={:.0}px\n",
+                options.len(),
+                first - r.left
+            ));
+        }
+    }
+    out
 }
 
 /// 真正去登记/清理自启，而不是只翻配置里的开关。
@@ -600,16 +644,19 @@ fn autostart_line(state: &crate::ui::State) -> (String, u32) {
 
 /// 分段选择的每段矩形。绘制与命中测试都走这里，避免两边算不一样
 fn choice_rects(r: D2D_RECT_F, n: usize) -> Vec<D2D_RECT_F> {
-    const SEG_W: f32 = 56.0;
     const GAP: f32 = 6.0;
     const H: f32 = 26.0;
-    let total = n as f32 * SEG_W + (n.saturating_sub(1)) as f32 * GAP;
+    // 左边留出标签的位置，剩下的按段数平分；段多时自动变窄，不会顶到标签
+    const LABEL_W: f32 = 104.0;
+    let avail = (r.right - r.left - LABEL_W).max(140.0);
+    let seg_w = ((avail - (n.saturating_sub(1)) as f32 * GAP) / n.max(1) as f32).clamp(40.0, 72.0);
+    let total = n as f32 * seg_w + (n.saturating_sub(1)) as f32 * GAP;
     let x0 = r.right - total;
     let y0 = r.top + 2.0;
     (0..n)
         .map(|i| {
-            let x = x0 + i as f32 * (SEG_W + GAP);
-            D2D_RECT_F { left: x, top: y0, right: x + SEG_W, bottom: y0 + H }
+            let x = x0 + i as f32 * (seg_w + GAP);
+            D2D_RECT_F { left: x, top: y0, right: x + seg_w, bottom: y0 + H }
         })
         .collect()
 }
