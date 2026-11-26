@@ -638,7 +638,9 @@ pub fn caret() -> Option<RECT> {
         // 会错过 60ms 的超时，而这一拍对牌子来说只是「位置晚 20ms」，
         // 直接退回鼠标反而让它跳一下。
         let mut code = send_query(hwnd, view, next_seq(), 60);
-        if code != 0 {
+        // 只在「这次发得很快就失败、像是偶发」时再试一次。目标线程本来就忙的话
+        // （往返已经几十毫秒，实测 p90 有 23ms、最长 88ms），重试只会把宿主再卡一回。
+        if code == 1 && RT.with(|c| c.get()) < 30_000 {
             code = send_query(hwnd, view, next_seq(), 60);
         }
         let shared = &*view;
