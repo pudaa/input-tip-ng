@@ -128,6 +128,9 @@ struct Runtime {
     motion_at: Instant,
     /// 上一帧「姿势」重画的时间：限制脸的重画频率，把节拍留给位置
     pose_at: Option<Instant>,
+    /// 上一次重画时用的速度（px/s）：速度变化也要触发重画，否则停下后
+    /// 身体会一直停在最后一次拉伸的形状里，直到别的状态变化才弹回圆形。
+    paint_speed: f32,
     /// 上一次读到的配置内容：内容变了才热加载（比 mtime 稳，不会被「往同一个文件里
     /// 写同样内容」这种自激操作带进死循环）
     cfg_text: Option<String>,
@@ -764,16 +767,22 @@ fn tick_inner() {
         // 快速甩动时每拍都重画，6ms 节拍被拖成约 15ms（≈68 次/秒）—— 这就是
         // 「快动时帧数明显变少」。挪位置只要 ~1.4ms，所以移动照常每拍走，
         // 脸在快速运动时先不重画（人眼也看不清），慢下来再补一帧。
-        let fast = rt.motion.speed() > 1200.0;
+        let speed = rt.motion.speed();
+        let fast = speed > 1200.0;
         let pose_due = rt
             .pose_at
             .map(|t| now.duration_since(t).as_millis() >= 16)
             .unwrap_or(true);
+        // 速度变化同样要重画：拉长是按速度算的，指针停下后速度归零，
+        // 若只靠情绪帧触发重画，身体会一直停在最后一次拉伸的形状里。
+        let stretch_due =
+            (speed - rt.paint_speed).abs() > 120.0 || (speed < 20.0 && rt.paint_speed >= 20.0);
         let need_paint = !same_look
             || state_changed
             || rt.last_show.is_none()
             || size_now.is_none()
-            || (robot_frame && !fast && pose_due);
+            || (robot_frame && !fast && pose_due)
+            || (stretch_due && !fast && pose_due);
 
         if need_paint {
             // 一次画到位：之前是「先按光标逻辑画在一处，再立刻 move_to 到鼠标右下角」，
@@ -809,6 +818,7 @@ fn tick_inner() {
                 present::show(hwnd_of(rt), &face, &style, &caret_rect, dpi, &policy, win_pos);
             add_cost(&PAINT_COST, t_show.elapsed().as_secs_f32() * 1000.0);
             rt.pose_at = Some(now);
+            rt.paint_speed = speed;
             painted = true;
             if let Some((x, y, w, h)) = shown {
                 // 限流：跟手时每 6ms 一条会把日志写爆（每次写都要开文件，也拖慢呈现）。
@@ -1201,6 +1211,7 @@ pub fn run(autostarted: bool) -> i32 {
                 motion_is_spring: false,
                 motion_at: Instant::now(),
                 pose_at: None,
+                paint_speed: 0.0,
                 cfg_text: config_text(),
                 cfg_check: None,
                 poll_ms: poll_ms,

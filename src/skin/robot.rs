@@ -340,13 +340,13 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
     // 画布留量：AA 透明边 + 点头下移（9%）+ 速度拉伸（每侧最大 13%）。
     // 不留够的话，快速甩动时被拉长的那一头会被窗口边界切成直边。
     let margin = ((head_px as f32) * 0.26).round().max(4.0) as i32;
-    // 状态圆点挂在外侧右下方：留一道空隙，不贴着头
-    let gap = ((head_px as f32) * 0.10).round().max(2.0) as i32;
+    // 状态圆点别在头的右下方：嵌进去约 12% 圆点直径，像徽章，不飘在外面
     let dot_d = ((head_px as f32) * 0.26).round().max(4.0) as i32;
+    let overlap = ((dot_d as f32) * 0.12).round().max(1.0) as i32;
     let head_cx = margin as f32 + head_px as f32 / 2.0;
     let head_cy = head_cx;
-    // 45° 方向：头半径 + 空隙 + 圆点半径，再投影到 x/y
-    let diag = (head_px as f32 / 2.0 + gap as f32 + dot_d as f32 / 2.0) * 0.707_106_78;
+    // 45° 方向：头半径 + 圆点半径 - 重叠，再投影到 x/y
+    let diag = (head_px as f32 / 2.0 + dot_d as f32 / 2.0 - overlap as f32) * 0.707_106_78;
     let dot_cx = head_cx + diag;
     let dot_cy = head_cy + diag;
     let side = (dot_cx + dot_d as f32 / 2.0).ceil() as i32 + 2;
