@@ -70,6 +70,7 @@ fn fill_ellipse(
     sin: f32,
     c: Rgb,
     alpha: f32,
+    clip_to_body: bool,
 ) {
     if a <= 0.0 || b <= 0.0 {
         return;
@@ -97,14 +98,21 @@ fn fill_ellipse(
                 }
             }
             if hits > 0 {
-                blend(buf, side, x, y, c, hits as f32 / n * alpha);
+                let mut cov = hits as f32 / n * alpha;
+                // 只在本体上画：高光这类「贴片」按目标 alpha 衰减，否则会在本体外
+                // 留下一圈半透明，白底（比如 Word）上非常明显。
+                if clip_to_body {
+                    let i = ((y * side + x) * 4) as usize;
+                    cov *= buf[i + 3] as f32 / 255.0;
+                }
+                blend(buf, side, x, y, c, cov);
             }
         }
     }
 }
 
 fn fill_circle(buf: &mut [u8], side: i32, cx: f32, cy: f32, r: f32, c: Rgb) {
-    fill_ellipse(buf, side, cx, cy, r, r, 1.0, 0.0, c, 1.0);
+    fill_ellipse(buf, side, cx, cy, r, r, 1.0, 0.0, c, 1.0, false);
 }
 
 /// 竖着的胶囊（眼睛）：圆心到线段的距离 <= 半径
@@ -180,7 +188,8 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
 
     let mut pixels = vec![0u8; (side * side * 4) as usize];
     let body_c = rgb(body);
-    let shine_c = rgb(lighten(body, 0.16));
+    // 近黑本体上 16% 的提亮根本看不出来；45% 才有一点「反光」的读感
+    let shine_c = rgb(lighten(body, 0.45));
     let eye_c = rgb(eye_color(body));
 
     // 速度拖影：往运动反方向甩一小段，低透明度 —— 让「被拉长」读得出来
@@ -197,28 +206,30 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
             sin,
             body_c,
             trail,
+            false,
         );
     }
     // 本体：沿运动方向拉长，垂直方向压扁；静止时退化成正圆
-    fill_ellipse(&mut pixels, side, cx, cy, a, b, cos, sin, body_c, 1.0);
+    fill_ellipse(&mut pixels, side, cx, cy, a, b, cos, sin, body_c, 1.0, false);
 
     // 高光：位置随朝向/俯仰偏移，再按同一个角度旋转；幅度跟着凝视一起放大
-    let hx0 = -pose.yaw * 0.24 * head_px;
-    let hy0 = -0.20 * head_px + pose.pitch * 0.16 * head_px;
+    let hx0 = -pose.yaw * 0.20 * head_px;
+    let hy0 = -0.24 * head_px + pose.pitch * 0.14 * head_px;
     let hx = cx + hx0 * cos - hy0 * sin;
     let hy = cy + hx0 * sin + hy0 * cos;
-    let shine = (0.30 * (1.0 - 0.4 * s)).max(0.12);
+    let shine = (0.26 * (1.0 - 0.4 * s)).max(0.10);
     fill_ellipse(
         &mut pixels,
         side,
         hx,
         hy,
-        a * 0.52,
-        b * 0.46,
+        a * 0.45,
+        b * 0.38,
         cos,
         sin,
         shine_c,
         shine,
+        true,
     );
 
     // 眼睛：胶囊。朝向决定三件事（这就是「眼睛线条的透视」）：

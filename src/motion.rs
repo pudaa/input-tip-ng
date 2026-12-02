@@ -76,6 +76,8 @@ pub struct Spring {
     max_lag: f32,
     speed: f32,
     primed: bool,
+    /// 上一次认下的目标点：静止时用它吸收 1px 级的目标抖动
+    held: (f32, f32),
 }
 
 impl Spring {
@@ -88,15 +90,28 @@ impl Spring {
             max_lag: max_lag.max(1.0),
             speed: 0.0,
             primed: false,
+            held: (0.0, 0.0),
         }
     }
 }
 
 impl Motion for Spring {
     fn step(&mut self, target: (i32, i32), dt: f32) -> (i32, i32) {
-        let (tx, ty) = (target.0 as f32, target.1 as f32);
+        let (mut tx, mut ty) = (target.0 as f32, target.1 as f32);
         if !self.primed {
             self.reset(target);
+        }
+        // 静止时的 1px 目标抖动（Word 的光标矩形会来回差 1px）会让整个球上下晃。
+        // 速度很低时，目标变化不超过 1.5px 就沿用上一次认下的点；超过就认新的。
+        if self.speed < 40.0 {
+            if (tx - self.held.0).abs() <= 1.5 && (ty - self.held.1).abs() <= 1.5 {
+                tx = self.held.0;
+                ty = self.held.1;
+            } else {
+                self.held = (tx, ty);
+            }
+        } else {
+            self.held = (tx, ty);
         }
         // 落后距离限幅：超出就把它拉回边界上，速度不动 —— 还是「被拴着」的感觉
         let (mut dx, mut dy) = (tx - self.pos.0, ty - self.pos.1);
@@ -131,6 +146,7 @@ impl Motion for Spring {
         self.pos = (at.0 as f32, at.1 as f32);
         self.vel = (0.0, 0.0);
         self.speed = 0.0;
+        self.held = (at.0 as f32, at.1 as f32);
         self.primed = true;
     }
 
