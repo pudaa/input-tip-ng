@@ -777,7 +777,11 @@ fn tick_inner() {
                 Look::Text { text, bg } => Face::Text { text, bg: *bg },
                 Look::Image { path } => Face::Image { path },
                 Look::Dot { bg } => Face::Dot { bg: *bg },
-                Look::Robot { ink } => Face::Robot { ink: *ink },
+                Look::Robot { ink, body } => Face::Robot {
+                    ink: *ink,
+                    body: *body,
+                    vel: rt.motion.velocity(),
+                },
             };
             let style = skin::Style {
                 fg: rt.theme.fg,

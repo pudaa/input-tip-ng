@@ -345,7 +345,11 @@ fn cmd_preview(state_key: &str) -> ExitCode {
             config::Look::Text { text, bg } => skin::Face::Text { text, bg: *bg },
             config::Look::Image { path } => skin::Face::Image { path },
             config::Look::Dot { bg } => skin::Face::Dot { bg: *bg },
-            config::Look::Robot { ink } => skin::Face::Robot { ink: *ink },
+            config::Look::Robot { ink, body } => skin::Face::Robot {
+                ink: *ink,
+                body: *body,
+                vel: (0.0, 0.0),
+            },
         };
         let policy = placement::Policy {
             offset: (theme.offset_x, theme.offset_y),
@@ -395,7 +399,7 @@ fn cmd_preview(state_key: &str) -> ExitCode {
             }
             config::Look::Image { path } => println!("预览结束（状态 {key}，图片 {path}）"),
             config::Look::Dot { bg } => println!("预览结束（状态 {key}，圆点 0x{bg:06X}）"),
-            config::Look::Robot { ink } => println!("预览结束（状态 {key}，机器人 0x{ink:06X}）"),
+            config::Look::Robot { ink, .. } => println!("预览结束（状态 {key}，状态色 0x{ink:06X}）"),
         }
     }
     // 显式放掉 D2D/DWrite：否则它们的 DLL 卸载回调会把进程退出码改成 0x87A，

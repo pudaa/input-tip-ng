@@ -265,6 +265,15 @@ fn peak_frac(mood: Mood) -> f32 {
     }
 }
 
+/// 调试开关：把速度钉死，用来截图核对速度拉伸（`ITNG_ROBOT_VEL=1400,0`，正常使用碰不到）
+fn forced_vel() -> Option<(f32, f32)> {
+    let v = std::env::var("ITNG_ROBOT_VEL").ok()?;
+    let mut it = v.split(',');
+    let x = it.next()?.trim().parse().ok()?;
+    let y = it.next()?.trim().parse().ok()?;
+    Some((x, y))
+}
+
 /// 调试开关：把心情钉死，用来截图核对表情（不写进配置，正常使用碰不到）
 /// `ITNG_ROBOT_MOOD=idle|blink|look-left|look-right|look|nod|think`
 fn forced_mood() -> Option<Mood> {
@@ -321,8 +330,11 @@ fn lighten(color: u32, amount: f32) -> u32 {
     (f((color >> 16) & 0xFF) << 16) | (f((color >> 8) & 0xFF) << 8) | f(color & 0xFF)
 }
 
-/// 画一帧机器人。`head` 是头的颜色（按输入法状态取），底色透明。
-pub fn render(head: u32, style: &Style, dpi: u32) -> Option<Rendered> {
+/// 画一帧机器人。`ink` 是状态色（右下角小圆点），`body` 是本体色，
+/// `vel` 是当前速度（像素/秒，用来做移动时的拉长/压扁）。底色透明。
+pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> Option<Rendered> {
+    let head = body;
+    let vel = forced_vel().unwrap_or(vel);
     let scale = dpi as f32 / 96.0;
     // 画布比头大一圈：点头时头会整体下移 ~9%，不留余量的话圆底会被窗口边界切平
     // （实测踩过：nod 那格下缘是直边）。这圈余量同时当抗锯齿的透明边。
@@ -346,9 +358,18 @@ pub fn render(head: u32, style: &Style, dpi: u32) -> Option<Rendered> {
         let cx = dip / 2.0;
         let cy = dip / 2.0 + pose.drop * d;
 
+        // 速度拉伸：沿**实际运动方向**拉长（斜向也对），不是只认横 / 竖。
+        // 做法是沿速度方向叠三层椭圆，合成一个被拉长的胶囊轮廓 —— 27px 的尺寸下
+        // 再旋转椭圆既看不出差别、还会让抗锯齿变脏；叠层在小尺寸下反而更干净。
+        let speed = (vel.0 * vel.0 + vel.1 * vel.1).sqrt();
+        let s = (speed / 2600.0).clamp(0.0, 1.0);
+        let (ux, uy) = if speed > 1.0 { (vel.0 / speed, vel.1 / speed) } else { (0.0, 0.0) };
+        // 每侧最多 8% 头径的位移（总长 +16%）；垂直方向略收一点，体积感不塌
+        let off = (d * 0.5) * s * 0.16;
+        let narrow = 1.0 - s * 0.05;
         // 假 3D：转头时头沿转轴方向压扁（正圆 → 窄一点的椭圆），低头时竖向压扁
-        let rx = (d / 2.0) * (1.0 - 0.10 * pose.yaw.abs());
-        let ry = (d / 2.0) * (1.0 - 0.06 * pose.squash) * (1.0 - 0.03 * pose.pitch.abs());
+        let rx = (d / 2.0) * (1.0 - 0.10 * pose.yaw.abs()) * narrow;
+        let ry = (d / 2.0) * (1.0 - 0.06 * pose.squash) * (1.0 - 0.03 * pose.pitch.abs()) * narrow;
 
         unsafe {
             rt.BeginDraw();
@@ -356,7 +377,13 @@ pub fn render(head: u32, style: &Style, dpi: u32) -> Option<Rendered> {
             // 椭圆用「圆角拉到一半的矩形」画：windows 0.62 里 D2D1_ELLIPSE 的点是
             // numerics::Vector2，为它多引一个 crate 不值当，两者像素上等价。
             if let Ok(head_brush) = rt.CreateSolidColorBrush(&paint::color(head, 1.0), None) {
-                rt.FillRoundedRectangle(&ellipse(cx, cy, rx, ry), &head_brush);
+                // 沿速度方向叠三层：静止时三层完全重合（退化成原来的圆）
+                for k in [-1.0f32, 0.0, 1.0] {
+                    rt.FillRoundedRectangle(
+                        &ellipse(cx + ux * off * k, cy + uy * off * k, rx, ry),
+                        &head_brush,
+                    );
+                }
             }
             // 高光：球面的明暗边界会随视角移动，转头时它往反方向让一点。
             // 这一笔比真做旋转便宜得多，却是「看起来有厚度」的主要来源。
@@ -387,6 +414,14 @@ pub fn render(head: u32, style: &Style, dpi: u32) -> Option<Rendered> {
                     };
                     rt.FillRoundedRectangle(&r, &eye_brush);
                 }
+            }
+            // 状态圆点：输入法状态只由这颗小点表达（本体永远是同一个颜色）。
+            // 贴在右下角、落在头内，不额外占画布，也不会被窗口边界裁掉。
+            if let Ok(dot_brush) = rt.CreateSolidColorBrush(&paint::color(ink, 1.0), None) {
+                let dr = (0.100 * d * narrow).max(1.2);
+                let dx = cx + 0.300 * d * narrow;
+                let dy = cy + 0.300 * d * narrow;
+                rt.FillRoundedRectangle(&ellipse(dx, dy, dr, dr), &dot_brush);
             }
             if let Err(e) = rt.EndDraw(None, None) {
                 crate::log::error("skin", &format!("机器人绘制失败: {e}"));

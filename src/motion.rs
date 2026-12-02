@@ -21,6 +21,9 @@ pub trait Motion: Send {
 
     /// 当前速度（像素/秒）。上层用它决定节拍，以及「快速运动时先不重画脸」。
     fn speed(&self) -> f32;
+
+    /// 速度向量（像素/秒）。给「沿运动方向拉长」这类表现用，不参与摆位。
+    fn velocity(&self) -> (f32, f32);
 }
 
 /// 立刻到位（没有惯性）
@@ -52,6 +55,10 @@ impl Motion for Snap {
 
     fn speed(&self) -> f32 {
         0.0
+    }
+
+    fn velocity(&self) -> (f32, f32) {
+        (0.0, 0.0)
     }
 }
 
@@ -129,5 +136,9 @@ impl Motion for Spring {
 
     fn speed(&self) -> f32 {
         self.speed
+    }
+
+    fn velocity(&self) -> (f32, f32) {
+        (self.vel.0, self.vel.1)
     }
 }

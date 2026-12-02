@@ -23,8 +23,9 @@ pub enum Face<'a> {
     Image { path: &'a str },
     /// 纯色圆点：直径来自 `dot_size`
     Dot { bg: u32 },
-    /// 矢量机器人：`ink` 是眼睛颜色（按状态取），底色透明
-    Robot { ink: u32 },
+    /// 矢量机器人：`ink` 是状态色（右下角小圆点），`body` 是本体色，
+    /// `vel` 是当前速度（像素/秒，用来做速度拉伸）。底色透明。
+    Robot { ink: u32, body: u32, vel: (f32, f32) },
 }
 
 /// 呈现用的样式：整主题共用，与「画什么内容」无关。
@@ -89,7 +90,7 @@ pub fn render(face: &Face, style: &Style, dpi: u32) -> Option<Rendered> {
         Face::Text { text, bg } => chip::render(text, *bg, style, dpi),
         Face::Image { path } => image::render(path, style, dpi),
         Face::Dot { bg } => dot::render(*bg, style, dpi),
-        Face::Robot { ink } => robot::render(*ink, style, dpi),
+        Face::Robot { ink, body, vel } => robot::render(*ink, *body, *vel, style, dpi),
     }
 }
 

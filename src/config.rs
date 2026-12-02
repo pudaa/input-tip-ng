@@ -77,6 +77,8 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     // 圆点直径（DIP），仅 skin=dot
     ("symbol", "dot_size", "10"),
     ("symbol", "robot_size", "22"),
+    // 机器人本体颜色（深灰）。状态色只用于右下角的小圆点
+    ("symbol", "robot_body", "0x3C3C41"),
     // 关掉后不做淡入淡出与交叉淡化，直接切换（有人就是不喜欢动效）
     ("symbol", "animate", "true"),
     // 鼠标模式的偏移：贴着指针右下角，太大就会和指针「拆成两组」
@@ -370,6 +372,8 @@ pub struct SymbolTheme {
     pub dot_size: f32,
     /// 机器人边长（DIP）。眼睛按边长的比例画，所以这个值就是「脸有多大」
     pub robot_size: f32,
+    /// 机器人本体颜色（不随输入法状态变；状态只由右下角的小圆点表达）
+    pub robot_body: u32,
     /// 是否做淡入淡出与交叉淡化
     pub animate: bool,
     /// 内容来源的原始值：text / dot / image / 皮肤包目录名
@@ -384,8 +388,8 @@ pub enum Look {
     Image { path: String },
     /// 纯色圆点：只留配色，不留字
     Dot { bg: u32 },
-    /// 矢量机器人：`ink` 是眼睛颜色（按状态取）
-    Robot { ink: u32 },
+    /// 矢量机器人：`ink` 是状态色（右下角小圆点），`body` 是本体色
+    Robot { ink: u32, body: u32 },
 }
 
 /// 一个用户皮肤包：`<skins>/<目录名>/` 下有 `skin.ini`（可选素材）。
@@ -762,6 +766,7 @@ impl AppConfig {
             anchor_align: Align::parse(&raw("anchor_align", "center")),
             dot_size: num("dot_size", 10.0).clamp(2.0, 64.0),
             robot_size: num("robot_size", 22.0).clamp(10.0, 96.0),
+            robot_body: parse_color(&raw("robot_body", "0x3C3C41")).unwrap_or(0x3C3C41),
             animate: flag("animate", true),
             skin: raw("skin", "text"),
         }
@@ -783,8 +788,11 @@ impl AppConfig {
         let pack = self.skin_pack();
         match self.renderer(pack.as_ref()) {
             Renderer::Dot => Look::Dot { bg: self.symbol_bg(state) },
-            // 机器人：眼睛用状态色。透明底，不画块 —— 它就是「两个眼睛」，不是牌子
-            Renderer::Robot => Look::Robot { ink: self.symbol_bg(state) },
+            // 机器人：本体固定色，状态色只给右下角的小圆点；眼睛按本体亮度自动取深浅
+            Renderer::Robot => Look::Robot {
+                ink: self.symbol_bg(state),
+                body: self.symbol_theme().robot_body,
+            },
             Renderer::Image => {
                 if let Some(path) = self.image_for(pack.as_ref(), state) {
                     return Look::Image { path };
