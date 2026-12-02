@@ -110,7 +110,8 @@ impl Motion for Spring {
         }
         // 静止时的 1px 目标抖动（Word 的光标矩形会来回差 1px）会让整个球上下晃。
         // 速度很低时，目标变化不超过 1.5px 就沿用上一次认下的点；超过就认新的。
-        if self.speed < 40.0 {
+        // 死区只服务「跟鼠标时的手抖」；跟光标是离散跳变，别在这里加延迟
+        if !self.caret && self.speed < 40.0 {
             if (tx - self.held.0).abs() <= 1.5 && (ty - self.held.1).abs() <= 1.5 {
                 tx = self.held.0;
                 ty = self.held.1;
@@ -132,9 +133,10 @@ impl Motion for Spring {
 
         // 帧间隔是会抖的（6—20ms），用固定子步积分，弹簧才不会在长间隔里炸掉
         let mut left = dt.clamp(0.001, 0.05);
-        // 跟光标：ω=48、ζ=0.85，约 30ms 就贴到位；跟鼠标保留原来的甩动手感
+        // 跟光标：ω=160、ζ=1.0，一帧就贴到位（打字要「时刻跟随」）；
+        // 跟鼠标保留原来的甩动手感
         let (omega, zeta) = if self.caret {
-            (48.0, 0.85)
+            (160.0, 1.0)
         } else {
             (self.omega, self.zeta)
         };

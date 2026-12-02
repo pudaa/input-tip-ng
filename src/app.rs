@@ -475,10 +475,11 @@ fn tick_inner() {
     // 指针在动的时候不去问 UIA/IA2 —— 那是一条跨进程链，实测一次 10~30ms（GTI 取不到时
     // 还要再走 UIA、MSAA、anchor），正好把跟随动画卡住。而「指针移动」本身不会改变文本光标，
     // 沿用上一次的探测结果就够了；指针停下来再重新问，打字场景不受影响。
+    // 打字期间一律走完整探测：指针哪怕有 1px 抖动，也不能因此退化成「只看 GTI 缓存」
     let need_probe = match follow {
         FollowMode::Mouse => false,
         FollowMode::Caret => true,
-        FollowMode::Auto => !pointer_active,
+        FollowMode::Auto => !pointer_active || rt.typing,
     };
     let (real_caret, real_source) = if follow == FollowMode::Mouse {
         (None, "none")
@@ -487,7 +488,7 @@ fn tick_inner() {
         let src = caret::source();
         rt.probe_cache = Some((r, src));
         (r, src)
-    } else if follow == FollowMode::Auto && pointer_active {
+    } else if follow == FollowMode::Auto && pointer_active && !rt.typing {
         // 指针在动、又不需要完整探测：只问一次 GTI（微秒级）。
         // 缓存里可能正好是 Word 光标闪烁的「灭拍」None；不复用的话会整段退回鼠标。
         match caret::quick() {
@@ -503,6 +504,8 @@ fn tick_inner() {
     // 真光标偶尔会漏一拍（滚动、焦点切换、目标进程忙），这时先沿用 LAST_REAL_HOLD_MS
     // 内的旧位置。不加这层的话，auto 模式会立刻改用鼠标，牌子在两个位置之间来回跳，
     // 比不跟还难受。
+    let probe_rect = real_caret;
+    let probe_src = real_source;
     let (mut real_caret, mut real_source) = (real_caret, real_source);
     let mut held = false;
     // 指针正在动的时候不沿用旧位置：那会让牌子在鼠标移动期间钉在 1 秒前的坐标上，
@@ -582,6 +585,26 @@ fn tick_inner() {
         };
         c
     };
+
+    // 排障开关：ITNG_TRACE=1 时把每一拍的探测结果与最终目标写进 trace-<日期>.log。
+    // 只在定位「跟随滞后」这类逐拍问题时开，平时没有开销。
+    if std::env::var_os("ITNG_TRACE").is_some() {
+        log::write(
+            "trace",
+            "debug",
+            &format!(
+                "probe={:?} psrc={} held={} target=({},{}) typing={} ptr_active={} proc={}",
+                probe_rect.map(|r| (r.left, r.top, r.right, r.bottom)),
+                probe_src,
+                held,
+                caret_rect.left,
+                caret_rect.top,
+                rt.typing,
+                pointer_active,
+                rt.last_proc
+            ),
+        );
+    }
 
     // 指针在动时，输入法状态不会因为移动而变化（能改变它的只有键盘、焦点和切换窗口）。
     // 以前这里只复用 50ms，等于每 50ms 就 SendMessageTimeout 一次：Chromium 的
@@ -929,6 +952,22 @@ fn tick_inner() {
                 add_cost(&MOVE_COST, t.elapsed().as_secs_f32() * 1000.0);
             }
         }
+    }
+    if std::env::var_os("ITNG_TRACE").is_some() {
+        log::write(
+            "trace",
+            "debug",
+            &format!(
+                "end caret=({},{}) desired={:?} pos={:?} speed={:.1} painted={} moved={}",
+                caret_rect.left,
+                caret_rect.top,
+                desired,
+                pos_now,
+                rt.motion.speed(),
+                painted,
+                moved
+            ),
+        );
     }
 }
 
