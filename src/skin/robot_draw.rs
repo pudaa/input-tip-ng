@@ -202,9 +202,9 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
     // 本体：沿运动方向拉长，垂直方向压扁；静止时退化成正圆
     fill_ellipse(&mut pixels, side, cx, cy, a, b, cos, sin, body_c, 1.0);
 
-    // 高光：位置随朝向/俯仰偏移，再按同一个角度旋转
-    let hx0 = -pose.yaw * 0.16 * head_px;
-    let hy0 = -0.20 * head_px + pose.pitch * 0.10 * head_px;
+    // 高光：位置随朝向/俯仰偏移，再按同一个角度旋转；幅度跟着凝视一起放大
+    let hx0 = -pose.yaw * 0.24 * head_px;
+    let hy0 = -0.20 * head_px + pose.pitch * 0.16 * head_px;
     let hx = cx + hx0 * cos - hy0 * sin;
     let hy = cy + hx0 * sin + hy0 * cos;
     let shine = (0.30 * (1.0 - 0.4 * s)).max(0.12);
@@ -221,12 +221,17 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
         shine,
     );
 
-    // 眼睛：胶囊；沿运动方向整体前移一点（被甩出去时眼睛看向前方）
-    let w = 0.087 * head_px;
-    let h = (0.341 * head_px * pose.open).max(0.055 * head_px);
+    // 眼睛：胶囊。朝向决定三件事（这就是「眼睛线条的透视」）：
+    // 1. 横向视差：眼睛比头多移，满幅 0.22D，不然左右看像没动；
+    // 2. 侧看时胶囊变窄（透视压缩），纵看时上下眼皮遮住、有效高度变短；
+    // 3. 纵向偏移：抬头/低头时眼睛整体上/下移 0.14D，一眼能看出来。
+    let gx = pose.yaw.clamp(-1.0, 1.0);
+    let gy = pose.pitch.clamp(-1.0, 1.0);
+    let w = 0.087 * head_px * (1.0 - 0.30 * gx.abs());
+    let h = (0.341 * head_px * pose.open * (1.0 - 0.28 * gy.abs())).max(0.055 * head_px);
     let lead = (a - r) * 0.35;
-    let shift_x = pose.yaw * 0.13 * head_px + ux * lead;
-    let shift_y = -pose.pitch * 0.07 * head_px + uy * lead;
+    let shift_x = gx * 0.22 * head_px + ux * lead;
+    let shift_y = -gy * 0.14 * head_px + uy * lead;
     for dir in [-1.0f32, 1.0] {
         let ex = cx + dir * 0.13 * head_px + shift_x;
         let ey = cy + shift_y;

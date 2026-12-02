@@ -21,11 +21,6 @@
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT};
-
-use crate::paint;
 use crate::skin::{Rendered, Style};
 use crate::signal::{Event, Signal};
 
@@ -190,9 +185,10 @@ impl Brain {
                 }
             }
         };
-        // 凝视：叠在心情姿势之上，幅度比「转头」小 —— 是「看着你」而不是「扭一下头」
-        p.yaw = (p.yaw + self.gaze * 0.5).clamp(-1.0, 1.0);
-        p.pitch = (p.pitch + self.gaze_pitch * 0.30 + self.gaze.abs() * 0.03)
+        // 凝视：叠在心情姿势之上。幅度要够大才看得出「在看」——
+        // 左右接近满幅（±0.95D 的视线感），上下 ±0.65，别只做一点点。
+        p.yaw = (p.yaw + self.gaze * 0.95).clamp(-1.0, 1.0);
+        p.pitch = (p.pitch + self.gaze_pitch * 0.65 + self.gaze.abs() * 0.04)
             .clamp(-1.0, 1.0);
         p
     }
@@ -286,23 +282,23 @@ pub fn feed(signal: &Signal) {
             // 光标横着挪了：回头跟过去。只认明显位移，光标呼吸抖动不算
             Signal::Caret(sample) => {
                 if sample.source == "mouse" {
-                    // 跟鼠标：看着**移动方向**（横纵都要，不是只看 x）
-                    if let (Some(prev_x), Some(prev_y)) = (b.last_x, b.last_y) {
-                        let dx = sample.rect.left - prev_x;
-                        let dy = sample.rect.top - prev_y;
-                        if dx.abs() + dy.abs() >= 1 {
-                            b.gaze_to = (dx as f32 / 22.0).clamp(-1.0, 1.0);
-                            b.gaze_pitch_to = (-(dy as f32) / 22.0).clamp(-1.0, 1.0);
-                            b.gaze_at = now;
-                        }
+                    // 跟鼠标：看着**移动方向**。用速度矢量而不是每拍位移：
+                    // 方向归一化后即使慢速也有明确朝向，速度越快捷越满。
+                    let (vx, vy) = sample.velocity;
+                    let speed = (vx * vx + vy * vy).sqrt();
+                    if speed > 12.0 {
+                        let strength = (speed / 650.0).clamp(0.25, 1.0);
+                        b.gaze_to = (vx / speed * strength).clamp(-1.0, 1.0);
+                        b.gaze_pitch_to = (-vy / speed * strength).clamp(-1.0, 1.0);
+                        b.gaze_at = now;
                     }
                 } else {
                     // 跟光标：看着**指针的位置**（相对牌子中心），不是光标移动方向
                     if let (Some(p), Some(s)) = (sample.pointer, sample.symbol) {
                         let dx = (p.0 - s.0) as f32;
                         let dy = (p.1 - s.1) as f32;
-                        b.gaze_to = (dx / 140.0).clamp(-1.0, 1.0);
-                        b.gaze_pitch_to = (-dy / 140.0).clamp(-1.0, 1.0);
+                        b.gaze_to = (dx / 110.0).clamp(-1.0, 1.0);
+                        b.gaze_pitch_to = (-dy / 110.0).clamp(-1.0, 1.0);
                         b.gaze_at = now;
                     }
                     // 光标大幅横移时保留原来的「转头」小表情
@@ -404,7 +400,19 @@ pub fn current_pose() -> Pose {
     let now = Instant::now();
     BRAIN.with(|b| {
         let b = b.borrow();
-        // preview 只渲染一帧、不经过 frame()，所以这里也要认调试开关
+        // preview 只渲染一帧、不经过 frame()，所以这里也要认调试开关。
+        // ITNG_ROBOT_LOOK=x,y 直接把视线钉到某个角度（截图核对凝视范围用）
+        if let Ok(v) = std::env::var("ITNG_ROBOT_LOOK") {
+            if let Some((x, y)) = v.split_once(',') {
+                if let (Ok(x), Ok(y)) = (x.trim().parse::<f32>(), y.trim().parse::<f32>()) {
+                    return Pose {
+                        yaw: x.clamp(-1.0, 1.0),
+                        pitch: y.clamp(-1.0, 1.0),
+                        ..Pose::NEUTRAL
+                    };
+                }
+            }
+        }
         if let Some(m) = forced_mood() {
             let mut tmp = Brain::new();
             tmp.mood = m;
@@ -473,189 +481,9 @@ fn ease(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
 }
 
-/// 按头的亮度选眼睛颜色：浅色头配深眼，深色头配白眼，小尺寸下也不会糊
-fn eye_color(head: u32) -> u32 {
-    let r = (head >> 16) & 0xFF;
-    let g = (head >> 8) & 0xFF;
-    let b = head & 0xFF;
-    // 感知亮度（Rec.601）。阈值偏保守：宁可给深色眼睛，也别让眼睛糊进头里
-    let luma = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
-    if luma > 0.62 { 0x1A1A1A } else { 0xFFFFFF }
-}
-
-/// 把头色提亮一档，用来画高光（不用纯白：大尺寸下纯白高光很刺眼）
-fn lighten(color: u32, amount: f32) -> u32 {
-    let f = |c: u32| -> u32 {
-        let v = c as f32 + (255.0 - c as f32) * amount;
-        v.round().clamp(0.0, 255.0) as u32
-    };
-    (f((color >> 16) & 0xFF) << 16) | (f((color >> 8) & 0xFF) << 8) | f(color & 0xFF)
-}
 
 /// 渲染入口：软件光栅化（见 `robot_draw`）。旧的 D2D 版本保留作对照。
 pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> Option<Rendered> {
     crate::skin::robot_draw::render(ink, body, vel, style, dpi)
 }
 
-/// 旧的 D2D 版本（不做抗锯齿，已不建议用；保留是为了对照/回退）
-#[allow(dead_code)]
-fn render_d2d(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> Option<Rendered> {
-    let head = body;
-    let vel = forced_vel().unwrap_or(vel);
-    let scale = dpi as f32 / 96.0;
-    let head_px = (style.robot_size * scale).round().max(8.0) as i32;
-    // 画布留量：AA 透明边 + 点头下移（9%）+ 速度拉伸（每侧最大 13%）。
-    // 不留够的话，快速甩动时被拉长的那一头会被窗口边界切成直边。
-    let margin = ((head_px as f32) * 0.26).round().max(4.0) as i32;
-    // 状态圆点别在头的右下方：嵌进去约 12% 圆点直径，像徽章，不飘在外面
-    let dot_d = ((head_px as f32) * 0.26).round().max(4.0) as i32;
-    let overlap = ((dot_d as f32) * 0.12).round().max(1.0) as i32;
-    let head_cx = margin as f32 + head_px as f32 / 2.0;
-    let head_cy = head_cx;
-    // 45° 方向：头半径 + 圆点半径 - 重叠，再投影到 x/y
-    let diag = (head_px as f32 / 2.0 + dot_d as f32 / 2.0 - overlap as f32) * 0.707_106_78;
-    let dot_cx = head_cx + diag;
-    let dot_cy = head_cy + diag;
-    let side = (dot_cx + dot_d as f32 / 2.0).ceil() as i32 + 2;
-    // 落点按头算；外侧圆点不参与定位，否则圆点大小一变头就跟着挪
-    let anchor = (margin, margin, head_px, head_px);
-    let pose = current_pose();
-    let eyes = eye_color(head);
-    let shine = lighten(head, 0.16);
-
-    // 3× 超采样：D2D 的 DC 渲染目标（GDI 兼容）实测不做抗锯齿 —— 显式设了
-    // D2D1_ANTIALIAS_MODE_PER_PRIMITIVE 边缘仍是 0/255 硬跳变。与其换渲染后端，
-    // 不如按 3 倍尺寸画、再盒式降采样：无论后端支不支持 AA，边缘都是平滑的。
-    // 代价只有一次 123²×4 的拷贝与平均（每次重画 ≤60 次/秒），可以忽略。
-    const SS: i32 = 3;
-    let big = side * SS;
-    paint::with_ctx(|ctx| -> Option<Rendered> {
-        let canvas = ctx.canvas(big, big, dpi * SS as u32)?;
-        let bounds = RECT { left: 0, top: 0, right: big, bottom: big };
-        canvas.bind(&bounds)?;
-        let bits = canvas.bits();
-        let rt = canvas.target();
-
-        // 头直径按配置值算（不受画布留白影响），这样改 robot_size 就是改脸的大小
-        let d = head_px as f32 / scale;
-        let cx = head_cx / scale;
-        let cy = head_cy / scale + pose.drop * d;
-
-        // 速度拉伸：沿**实际运动方向**拉长（斜向也对），不是只认横 / 竖。
-        // 做法是沿速度方向叠三层椭圆，合成一个被拉长的胶囊轮廓 —— 27px 的尺寸下
-        // 再旋转椭圆既看不出差别、还会让抗锯齿变脏；叠层在小尺寸下反而更干净。
-        let speed = (vel.0 * vel.0 + vel.1 * vel.1).sqrt();
-        let s = (speed / 2000.0).clamp(0.0, 1.0);
-        let (ux, uy) = if speed > 1.0 { (vel.0 / speed, vel.1 / speed) } else { (0.0, 0.0) };
-        // 每侧最多 13% 头径（总长 +26%）；垂直方向略收，体积感不塌。
-        // 2000px/s 就到顶：弹簧甩动时很容易超过这个速度，再高只会更糊。
-        let off = (d * 0.5) * s * 0.26;
-        let narrow = 1.0 - s * 0.07;
-        // 假 3D：转头时头沿转轴方向压扁（正圆 → 窄一点的椭圆），低头时竖向压扁
-        let rx = (d / 2.0) * (1.0 - 0.10 * pose.yaw.abs()) * narrow;
-        let ry = (d / 2.0) * (1.0 - 0.06 * pose.squash) * (1.0 - 0.03 * pose.pitch.abs()) * narrow;
-
-        unsafe {
-            // DC 渲染目标默认是**不做抗锯齿**的（GDI 兼容那一套），
-            // 不显式打开的话圆边就是硬阶梯 —— 这就是「外缘锯齿明显」的根因。
-            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            rt.BeginDraw();
-            rt.Clear(Some(&paint::color(0, 0.0)));
-            // 椭圆用「圆角拉到一半的矩形」画：windows 0.62 里 D2D1_ELLIPSE 的点是
-            // numerics::Vector2，为它多引一个 crate 不值当，两者像素上等价。
-            if let Ok(head_brush) = rt.CreateSolidColorBrush(&paint::color(head, 1.0), None) {
-                // 沿速度方向叠三层：静止时三层完全重合（退化成原来的圆）
-                for k in [-1.0f32, 0.0, 1.0] {
-                    rt.FillRoundedRectangle(
-                        &ellipse(cx + ux * off * k, cy + uy * off * k, rx, ry),
-                        &head_brush,
-                    );
-                }
-            }
-            // 高光：球面的明暗边界会随视角移动，转头时它往反方向让一点。
-            // 这一笔比真做旋转便宜得多，却是「看起来有厚度」的主要来源。
-            if let Ok(shine_brush) = rt.CreateSolidColorBrush(&paint::color(shine, 0.30), None) {
-                let hx = cx - pose.yaw * 0.16 * d;
-                let hy = cy - 0.20 * d + pose.pitch * 0.10 * d;
-                rt.FillRoundedRectangle(&ellipse(hx, hy, rx * 0.52, ry * 0.46), &shine_brush);
-            }
-            if let Ok(eye_brush) = rt.CreateSolidColorBrush(&paint::color(eyes, 1.0), None) {
-                // 眼睛：宽 0.087D、高 0.341D 的胶囊，两眼中心各偏 ±0.13D
-                let w = 0.087 * d;
-                let h = (0.341 * d * pose.open).max(0.055 * d); // 闭眼留一条线，不是消失
-                // 视差：眼睛比头多移一点，「头转过去」的感觉就出来了
-                let shift_x = pose.yaw * 0.13 * d;
-                let shift_y = -pose.pitch * 0.07 * d;
-                for dir in [-1.0f32, 1.0] {
-                    let ex = cx + dir * 0.13 * d + shift_x;
-                    let ey = cy + shift_y;
-                    let r = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: ex - w / 2.0,
-                            top: ey - h / 2.0,
-                            right: ex + w / 2.0,
-                            bottom: ey + h / 2.0,
-                        },
-                        radiusX: w / 2.0,
-                        radiusY: w / 2.0,
-                    };
-                    rt.FillRoundedRectangle(&r, &eye_brush);
-                }
-            }
-            // 状态圆点：输入法状态只由这颗小点表达（本体永远是同一个颜色）。
-            // 挂在**头外侧**右下方，留一道空隙；落点按头算，所以它不会推着头走。
-            if let Ok(dot_brush) = rt.CreateSolidColorBrush(&paint::color(ink, 1.0), None) {
-                let dr = (dot_d as f32 / scale / 2.0).max(1.2);
-                let dx = dot_cx / scale;
-                let dy = dot_cy / scale;
-                rt.FillRoundedRectangle(&ellipse(dx, dy, dr, dr), &dot_brush);
-            }
-            if let Err(e) = rt.EndDraw(None, None) {
-                crate::log::error("skin", &format!("机器人绘制失败: {e}"));
-            }
-        }
-
-        // 先把 3× 像素拷出来，再按 3×3 盒式平均成目标尺寸。
-        // D2D 输出是预乘 alpha，四个通道各自平均就是正确的预乘混合。
-        let mut pixels = vec![0u8; (side * side * 4) as usize];
-        if !bits.is_null() {
-            let src_len = (big * big * 4) as usize;
-            let src = unsafe { std::slice::from_raw_parts(bits as *const u8, src_len) };
-            let n = (SS * SS) as u32;
-            for y in 0..side {
-                for x in 0..side {
-                    let mut acc = [0u32; 4];
-                    for sy in 0..SS {
-                        for sx in 0..SS {
-                            let si = (((y * SS + sy) * big + x * SS + sx) * 4) as usize;
-                            for c in 0..4 {
-                                acc[c] += src[si + c] as u32;
-                            }
-                        }
-                    }
-                    let di = ((y * side + x) * 4) as usize;
-                    for c in 0..4 {
-                        pixels[di + c] = (acc[c] / n) as u8;
-                    }
-                }
-            }
-        }
-        Some(Rendered {
-            pixels,
-            width: side,
-            height: side,
-            play: None,
-            anchor: Some(anchor),
-        })
-    })
-    .flatten()
-}
-
-/// 以 (cx, cy) 为中心、半径 (rx, ry) 的椭圆 —— 用圆角拉满的矩形表示
-fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> D2D1_ROUNDED_RECT {
-    D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F { left: cx - rx, top: cy - ry, right: cx + rx, bottom: cy + ry },
-        radiusX: rx,
-        radiusY: ry,
-    }
-}

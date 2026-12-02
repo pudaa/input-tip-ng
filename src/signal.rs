@@ -68,6 +68,8 @@ pub struct CaretSample<'a> {
     pub inject: (i32, i32, i32, i64),
     /// 指针屏幕坐标（取不到为 None）
     pub pointer: Option<(i32, i32)>,
+    /// 当前落点速度（像素/秒）：跟鼠标时皮肤用它算「看着移动方向」
+    pub velocity: (f32, f32),
     /// 牌子锚点中心的屏幕坐标：皮肤想「看着指针」时自己减一下
     pub symbol: Option<(i32, i32)>,
 }

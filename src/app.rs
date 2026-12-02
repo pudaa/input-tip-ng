@@ -749,6 +749,7 @@ fn tick_inner() {
         exe: &proc_name,
         inject: caret::inject_diag(),
         pointer: cursor_now,
+        velocity: rt.motion.velocity(),
         symbol: present::current_pos().map(|(x, y)| {
             let (ix, iy) = present::current_inset();
             let (aw, ah) = present::current_anchor_size().unwrap_or((0, 0));
