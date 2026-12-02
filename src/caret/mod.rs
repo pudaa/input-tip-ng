@@ -114,6 +114,30 @@ fn heavy_cached() -> Option<(RECT, &'static str)> {
     })
 }
 
+/// 只问 GTI 的「快速光标」：微秒级，供指针移动期间使用。
+///
+/// 指针在动时跳过完整探测（UIA 一次 10—30ms，会把跟随节拍卡住），但如果完全
+/// 复用上一次缓存，Word 光标闪烁的「灭拍」会让缓存里恰好是 None，整段鼠标移动
+/// 都退成跟鼠标 —— 用户看到的就是「弹去鼠标再弹回」。GTI 便宜到可以每拍都问，
+/// Word / Edit 这类窗口的光标就一直读得到。
+pub fn quick() -> Option<RECT> {
+    let (hwnd, caret) = gti::caret()?;
+    let mut pt = POINT { x: caret.left, y: caret.top };
+    unsafe {
+        if !ClientToScreen(hwnd, &mut pt).as_bool() {
+            return None;
+        }
+    }
+    let width = (caret.right - caret.left).max(1);
+    let height = (caret.bottom - caret.top).max(1);
+    Some(RECT {
+        left: pt.x,
+        top: pt.y,
+        right: pt.x + width,
+        bottom: pt.y + height,
+    })
+}
+
 /// 返回 caret 的屏幕坐标矩形
 pub fn rect() -> Option<RECT> {
     if let Some((hwnd, caret)) = gti::caret() {

@@ -42,7 +42,11 @@ const ANIM_COOLDOWN_MS: u64 = 400;
 /// 原来是 500ms，日志里仍有大量单拍段（113 段里 48 段只有一拍），牌子在光标和鼠标
 /// 之间来回跳。现在两层配合：DLL 侧先扛 800ms 的短缺口，超过之后宿主这层再顶 1 秒。
 /// 窗口不能无限长 —— 光标真的走了（切窗口、点别处）要能及时退回鼠标。
-const LAST_REAL_HOLD_MS: u128 = 1000;
+const LAST_REAL_HOLD_MS: u128 = 1500;
+
+/// 指针活动期间沿用真光标的窗口：必须跨过文字光标的闪烁周期（Word 约 0.5s 灭），
+/// 否则「灭拍 + 动一下鼠标」就会退成跟鼠标、下一拍又弹回光标。
+const LAST_REAL_HOLD_POINTER_MS: u128 = 3000;
 
 /// Windows 默认的定时器粒度是 15.6ms，等待超时也会被它拖住；只在动画期间把粒度
 /// 抬到 1ms（timeBeginPeriod），停下就还回去 —— 常驻工具不该一直占着高精度定时器。
@@ -81,6 +85,9 @@ struct Runtime {
     /// 最近一次「真光标」的位置与时间：TSF/UIA 偶尔漏一拍时沿用它，
     /// 避免牌子在光标和指针之间来回跳
     last_real: Option<(RECT, std::time::Instant)>,
+    /// 看到真光标那一刻的指针位置：指针一直留在附近时，即使探测暂时读不到光标，
+    /// 也继续显示在光标处（Word 闪烁/失焦读不到的时候，别整段弹到鼠标上）。
+    last_real_pointer: Option<(i32, i32)>,
     last_show: Option<Instant>,
     /// 只在用户真的在输入时显示（点一下窗口不算）
     idle_limit_ms: u32,
@@ -480,6 +487,16 @@ fn tick_inner() {
         let src = caret::source();
         rt.probe_cache = Some((r, src));
         (r, src)
+    } else if follow == FollowMode::Auto && pointer_active {
+        // 指针在动、又不需要完整探测：只问一次 GTI（微秒级）。
+        // 缓存里可能正好是 Word 光标闪烁的「灭拍」None；不复用的话会整段退回鼠标。
+        match caret::quick() {
+            Some(r) => {
+                rt.probe_cache = Some((Some(r), "gti"));
+                (Some(r), "gti")
+            }
+            None => rt.probe_cache.unwrap_or((None, "none")),
+        }
     } else {
         rt.probe_cache.unwrap_or((None, "none"))
     };
@@ -496,9 +513,19 @@ fn tick_inner() {
         // GTI 在「灭」的半拍返回 None。以前这时只要指针一动就直接退回鼠标，
         // 一帧后光标又回来 —— 屏幕上就是「跑回鼠标再弹回光标」（Word 稳定复现）。
         // 1.5s 足够跨过闪烁周期，又不会像旧版那样把牌子钉在 1 秒前的坐标上。
-        let limit = if pointer_active { 1500 } else { LAST_REAL_HOLD_MS };
+        let limit = if pointer_active {
+            LAST_REAL_HOLD_POINTER_MS
+        } else {
+            LAST_REAL_HOLD_MS
+        };
+        // 指针基本没离开「上次看到光标时」的位置：即使超时也继续挂着。
+        // Word 的 GTI 在闪烁/失焦时会长时间读不到，牌子不该因此弹去鼠标再弹回。
+        let pointer_near = match (rt.last_real_pointer, cursor_now) {
+            (Some(a), Some(b)) => (a.0 - b.0).abs() + (a.1 - b.1).abs() <= 40,
+            _ => false,
+        };
         if let Some((r, at)) = rt.last_real {
-            if now_probe.duration_since(at).as_millis() < limit {
+            if pointer_near || now_probe.duration_since(at).as_millis() < limit {
                 real_caret = Some(r);
                 real_source = "hold";
                 held = true;
@@ -508,6 +535,7 @@ fn tick_inner() {
     if let Some(r) = real_caret {
         if !held {
             rt.last_real = Some((r, now_probe));
+            rt.last_real_pointer = cursor_now;
         }
     }
 
@@ -684,6 +712,8 @@ fn tick_inner() {
         }
     }
 
+    // 跟光标时用更硬的弹簧（打字要贴手）；跟鼠标保留甩动手感
+    rt.motion.set_caret(!use_mouse);
     let dt = Instant::now()
         .duration_since(rt.motion_at)
         .as_secs_f32()
@@ -1218,6 +1248,7 @@ pub fn run(autostarted: bool) -> i32 {
                 last_state: None,
                 last_caret: None,
                 last_real: None,
+                last_real_pointer: None,
                 last_show: None,
                 last_miss: None,
                 typing: false,

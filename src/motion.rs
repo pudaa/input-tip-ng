@@ -24,6 +24,10 @@ pub trait Motion: Send {
 
     /// 速度向量（像素/秒）。给「沿运动方向拉长」这类表现用，不参与摆位。
     fn velocity(&self) -> (f32, f32);
+
+    /// 切换「跟光标」模式：文字光标是一格一格跳的，要更硬、几乎不拖；
+    /// 跟鼠标时才保留明显的惯性。默认实现忽略。
+    fn set_caret(&mut self, _on: bool) {}
 }
 
 /// 立刻到位（没有惯性）
@@ -76,6 +80,8 @@ pub struct Spring {
     max_lag: f32,
     speed: f32,
     primed: bool,
+    /// 跟光标模式：用更硬的一组参数，避免打字时明显滞后
+    caret: bool,
     /// 上一次认下的目标点：静止时用它吸收 1px 级的目标抖动
     held: (f32, f32),
 }
@@ -90,6 +96,7 @@ impl Spring {
             max_lag: max_lag.max(1.0),
             speed: 0.0,
             primed: false,
+            caret: false,
             held: (0.0, 0.0),
         }
     }
@@ -125,8 +132,14 @@ impl Motion for Spring {
 
         // 帧间隔是会抖的（6—20ms），用固定子步积分，弹簧才不会在长间隔里炸掉
         let mut left = dt.clamp(0.001, 0.05);
-        let k = self.omega * self.omega;
-        let c = 2.0 * self.zeta * self.omega;
+        // 跟光标：ω=48、ζ=0.85，约 30ms 就贴到位；跟鼠标保留原来的甩动手感
+        let (omega, zeta) = if self.caret {
+            (48.0, 0.85)
+        } else {
+            (self.omega, self.zeta)
+        };
+        let k = omega * omega;
+        let c = 2.0 * zeta * omega;
         while left > 0.0 {
             let h = left.min(0.004);
             let (dx, dy) = (tx - self.pos.0, ty - self.pos.1);
@@ -156,5 +169,9 @@ impl Motion for Spring {
 
     fn velocity(&self) -> (f32, f32) {
         (self.vel.0, self.vel.1)
+    }
+
+    fn set_caret(&mut self, on: bool) {
+        self.caret = on;
     }
 }
