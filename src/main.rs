@@ -11,18 +11,23 @@
 
 mod app;
 mod autostart;
+mod baseline;
 mod caret;
 mod config;
-mod face;
 mod icon;
 mod ime;
 mod inject;
 mod log;
 mod mem;
+mod motion;
 mod migrate;
+mod paint;
+mod placement;
+mod present;
 mod process;
+mod signal;
+mod skin;
 mod state;
-mod symbol;
 mod token;
 mod tray;
 mod ui;
@@ -49,13 +54,20 @@ input-tip-ng —— InputTip 的 Rust 重写版
   input-tip-ng --migrate <旧 config.ini>  从旧版配置迁移文字牌、白名单与运行参数
   input-tip-ng --gen-icon <输出 ico>  生成多尺寸应用图标（16~256）
   input-tip-ng --face-test <图片路径>  检查图片/GIF 能否解码，打印尺寸与每帧时长
+  input-tip-ng --skins               列出皮肤包与当前选择（放一个目录就是注册一个皮肤）
+  input-tip-ng --bitness [pid]       打印进程位宽（不给 pid 就看前台窗口）
+  input-tip-ng --export-test [pid] [模块] [符号]  在目标进程里解析导出地址（不注入；默认自己）
+  input-tip-ng --baseline <目录>     记录各状态 × 四档 DPI 的像素基线（重构前的验收网）
+  input-tip-ng --baseline-check <目录> 重新渲染并与基线逐字节比对（不一致时退出码 1）
   input-tip-ng --diag               打印当前前台窗口的光标探测全链路诊断
   input-tip-ng --uia-dump           摊开 UIA 文本模式的每一项能力（定位「有模式但没矩形」）
   input-tip-ng --uia-pid <pid>      对指定进程的窗口做同样的摊开（不要求它在最前）
   input-tip-ng --estimate-test [pid] [n] 摊开「文本+字体推算光标」的每一步（校验位置用）
   input-tip-ng --layout-dump <页> [宽]  转储设置页布局数值（校验排版用）
+  input-tip-ng --log-test           自检数据目录能否写入，打印真实错误
   input-tip-ng --ia2-test <HWND>    对指定窗口做 IAccessible2 光标探测（不要求它在最前）
   input-tip-ng --inject-test <pid>    对指定进程验证注入式光标读取链路
+  input-tip-ng --inject-verdict <exe...>  问「这个进程为什么不注入」：内置/自定/排除/未列入
   input-tip-ng --inject-bench <pid> [轮数] 实测单次注入查询耗时（决定缓存窗口取值）
   input-tip-ng --mem-report         按子系统分段测量本进程内存（定位 57MB 花在哪）
   input-tip-ng --mem-loop [次数]    连打 N 次光标探测，看内存/线程/句柄涨在哪一级
@@ -98,13 +110,22 @@ fn main() -> ExitCode {
         "--migrate" => cmd_migrate(args.get(1).map(String::as_str)),
         "--gen-icon" => cmd_gen_icon(args.get(1).map(String::as_str)),
         "--face-test" => cmd_face_test(args.get(1).map(String::as_str)),
+        "--skins" => cmd_skins(),
+        "--bitness" => cmd_bitness(args.get(1).map(String::as_str)),
+        "--export-test" => cmd_export_test(),
+        "--baseline" => ExitCode::from(baseline::run(args.get(1).map(String::as_str)) as u8),
+        "--baseline-check" => {
+            ExitCode::from(baseline::check(args.get(1).map(String::as_str)) as u8)
+        }
         "--diag" => with_com(cmd_diag),
         "--uia-dump" => with_com(cmd_uia_dump),
         "--uia-pid" => with_com(cmd_uia_pid),
         "--estimate-test" => with_com(cmd_estimate_test),
         "--layout-dump" => cmd_layout_dump(),
+        "--log-test" => cmd_log_test(),
         "--ia2-test" => with_com(cmd_ia2_test),
         "--inject-test" => with_com(cmd_inject_test),
+        "--inject-verdict" => cmd_inject_verdict(args.get(1..).unwrap_or(&[])),
         "--inject-bench" => with_com(cmd_inject_bench),
         "--mem-report" => with_com(cmd_mem_report),
         "--mem-loop" => with_com(cmd_mem_loop),
@@ -269,9 +290,12 @@ fn cmd_preview(state_key: &str) -> ExitCode {
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
     };
 
-    let cfg = config::AppConfig::load();
+    // 用 load_quiet：load 会顺手把缺省键写回文件，预览只是看一眼不该动配置
+    // （指向 fixture 做基线时更明显：跑一次预览就把 fixture 撑大并留下重复键）
+    let cfg = config::AppConfig::load_quiet();
     let theme = cfg.symbol_theme();
-    symbol::set_switch_ms(theme.switch_ms);
+    present::set_switch_ms(theme.switch_ms);
+    present::set_animate(theme.animate);
     let mut shots: Vec<(config::Look, &'static str)> = Vec::new();
     for key in state_key.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let state = state::InputState::from_key(key).unwrap_or(state::InputState::Cn);
@@ -283,7 +307,7 @@ fn cmd_preview(state_key: &str) -> ExitCode {
             "EN",
         ));
     }
-    let style = symbol::Style {
+    let style = skin::Style {
         fg: theme.fg,
         font: &theme.font,
         size: theme.size,
@@ -291,9 +315,11 @@ fn cmd_preview(state_key: &str) -> ExitCode {
         opacity: theme.opacity,
         corner: theme.corner,
         image_size: theme.image_size,
+        dot_size: theme.dot_size,
+        robot_size: theme.robot_size,
     };
 
-    let hwnd = symbol::create();
+    let hwnd = present::create();
     if hwnd.0.is_null() {
         eprintln!("创建预览窗口失败");
         return ExitCode::from(1);
@@ -316,18 +342,19 @@ fn cmd_preview(state_key: &str) -> ExitCode {
     let mut next = 1usize;
     let mut show_one = |shot: &(config::Look, &'static str), path: Option<&String>| {
         let face = match &shot.0 {
-            config::Look::Text { text, bg } => face::Face::Text { text, bg: *bg },
-            config::Look::Image { path } => face::Face::Image { path },
+            config::Look::Text { text, bg } => skin::Face::Text { text, bg: *bg },
+            config::Look::Image { path } => skin::Face::Image { path },
+            config::Look::Dot { bg } => skin::Face::Dot { bg: *bg },
+            config::Look::Robot { ink } => skin::Face::Robot { ink: *ink },
         };
-        let rect = symbol::show(
-            hwnd,
-            &face,
-            &style,
-            (theme.offset_x, theme.offset_y),
-            &caret,
-            dpi,
-            None,
-        );
+        let policy = placement::Policy {
+            offset: (theme.offset_x, theme.offset_y),
+            anchor: theme.anchor,
+            gap: theme.anchor_gap,
+            shift: theme.anchor_shift,
+            align: theme.anchor_align,
+        };
+        let rect = present::show(hwnd, &face, &style, &caret, dpi, &policy, None);
         if let (Some(path), Some((x, y, w, h))) = (path, rect) {
             // 窗口句柄的坐标会被 DPI 虚拟化，这里直接把渲染时的物理坐标交给外部截图脚本
             let _ = std::fs::write(path, format!("{x} {y} {w} {h}"));
@@ -350,7 +377,7 @@ fn cmd_preview(state_key: &str) -> ExitCode {
                 DispatchMessageW(&mut msg);
             }
             // 预览也要推进动画，否则一直停在淡入的第一帧（alpha=0，什么都看不见）
-            let _ = symbol::tick_animation(hwnd);
+            let _ = present::tick_animation(hwnd);
             if shots.len() > 1 && shown_at.elapsed().as_millis() >= 1200 {
                 shown_at = std::time::Instant::now();
                 let shot = &shots[next % shots.len()];
@@ -367,8 +394,97 @@ fn cmd_preview(state_key: &str) -> ExitCode {
                 println!("预览结束（状态 {key}，文字 {text}，底色 0x{bg:06X}）")
             }
             config::Look::Image { path } => println!("预览结束（状态 {key}，图片 {path}）"),
+            config::Look::Dot { bg } => println!("预览结束（状态 {key}，圆点 0x{bg:06X}）"),
+            config::Look::Robot { ink } => println!("预览结束（状态 {key}，机器人 0x{ink:06X}）"),
         }
     }
+    // 显式放掉 D2D/DWrite：否则它们的 DLL 卸载回调会把进程退出码改成 0x87A，
+    // 命令行下 `echo $?` 就不对了（--preview 也是给人用，同样受益）
+    present::release();
+    ExitCode::SUCCESS
+}
+
+/// 位宽诊断：注入只对同架构进程可用，这一条能一眼看清是「不支持」还是「权限不够」
+fn cmd_bitness(pid: Option<&str>) -> ExitCode {
+    let host = process::host();
+    let target = match pid {
+        Some(v) => v.trim().parse::<u32>().ok(),
+        None => None,
+    };
+    let (pid, bits) = match target {
+        Some(pid) => (Some(pid), process::bitness(pid)),
+        None => unsafe {
+            let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            let mut p = 0u32;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut p));
+            (Some(p), process::bitness_of_window(fg))
+        },
+    };
+    println!("宿主位宽: {}", host.label());
+    match bits {
+        Some(b) => {
+            let ok = matches!(inject::supported(pid.unwrap_or(0)), Ok(_));
+            println!(
+                "进程 {pid:?}: {} → 注入{}",
+                b.label(),
+                if ok { "可用" } else { "不可用（该架构的 DLL 没编出来）" }
+            );
+            ExitCode::SUCCESS
+        }
+        None => {
+            println!("进程 {pid:?}: 读不出位宽（进程不存在或权限不足）");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// 跨位宽导出解析的对账工具：拿自己的 pid 跑，结果应等于 GetProcAddress
+fn cmd_export_test() -> ExitCode {
+    // 不给 pid 就拿自己当靶子：结果可以和自己进程里的 GetProcAddress 对账
+    let pid = std::env::args()
+        .nth(2)
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or_else(std::process::id);
+    let module = std::env::args().nth(3).unwrap_or_else(|| "kernel32.dll".to_string());
+    let symbol = std::env::args().nth(4).unwrap_or_else(|| "LoadLibraryW".to_string());
+    println!("{}", inject::export_probe(pid, &module, &symbol));
+    if pid == std::process::id() {
+        // 自证：同一个符号用系统 API 取一遍，两个数必须一样
+        unsafe {
+            let h = windows::Win32::System::LibraryLoader::GetModuleHandleW(&windows::core::HSTRING::from(module.as_str()));
+            if let Ok(h) = h {
+                let p = windows::Win32::System::LibraryLoader::GetProcAddress(
+                    h,
+                    windows::core::PCSTR(
+                        std::ffi::CString::new(symbol.as_str()).unwrap().as_bytes_with_nul().as_ptr(),
+                    ),
+                );
+                if let Some(f) = p {
+                    println!("对照 GetProcAddress = 0x{:X}", f as usize);
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_skins() -> ExitCode {
+    let cfg = config::AppConfig::load_quiet();
+    let theme = cfg.symbol_theme();
+    println!("皮肤目录: {}", config::skins_root().display());
+    let packs = config::list_skins();
+    if packs.is_empty() {
+        println!("（还没有皮肤包）");
+    } else {
+        for p in &packs {
+            let r = p.renderer_name().unwrap_or("text");
+            println!("  {:<16} {}  [renderer={}]", p.id, p.name, r);
+        }
+    }
+    println!();
+    println!("当前 [symbol] skin = {}", theme.skin);
+    println!("内置值：text（文字牌）/ dot（圆点）/ image（用户素材）");
+    println!("自定义：把上面任意一个 id 写进 config.ini 的 [symbol] skin 即可");
     ExitCode::SUCCESS
 }
 
@@ -386,6 +502,32 @@ fn cmd_inject_test() -> ExitCode {
         }
     };
     println!("{}", inject::force_test(pid));
+    ExitCode::SUCCESS
+}
+
+/// 问「这个进程为什么(不)注入」：把判定与依据摊开，省掉翻日志反推那一步。
+/// 一次可给多个进程名；名字大小写不敏感。
+fn cmd_inject_verdict(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("用法: input-tip-ng --inject-verdict <exe> [exe...]");
+        return ExitCode::from(2);
+    }
+    let listed = inject::allowed_list();
+    if !inject::switch_on() {
+        println!("注入开关: 关闭（[inject] enabled=false，名单不生效）");
+    } else if listed.first().map(|s| s.as_str()) == Some("*") {
+        println!("注入名单: 全部（config.ini 里写了 exes=*）");
+    } else {
+        println!("注入名单: {} 个 — {}", listed.len(), listed.join(","));
+    }
+    for name in args {
+        let v = inject::verdict_of(name);
+        println!(
+            "  {name:<24} {}（{}）",
+            if v.allowed() { "允许" } else { "不允许" },
+            v.label()
+        );
+    }
     ExitCode::SUCCESS
 }
 
@@ -446,6 +588,38 @@ fn cmd_uia_dump() -> ExitCode {
     crate::caret::wake_accessible_now();
     std::thread::sleep(std::time::Duration::from_millis(600));
     println!("{}", caret::uia_dump());
+    ExitCode::SUCCESS
+}
+
+/// 数据目录自检：把「能不能写」的真实错误打出来（不弹框）
+fn cmd_log_test() -> ExitCode {
+    println!("数据目录: {}", crate::log::root_dir().display());
+    println!("目录存在: {}", crate::log::root_dir().exists());
+    println!("进程身份: {}", crate::token::describe());
+    println!("令牌细节: {}", crate::token::detail());
+
+    crate::log::write("selftest", "info", "写入自检");
+    match crate::log::last_fail() {
+        Some(e) => println!("log::write 失败: {e}"),
+        None => println!("log::write 成功"),
+    }
+
+    let dir = crate::log::log_dir();
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => println!("create_dir_all: OK ({})", dir.display()),
+        Err(e) => println!("create_dir_all 失败: {e}"),
+    }
+    let path = dir.join("selftest-direct.log");
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            match writeln!(f, "direct write ok") {
+                Ok(()) => println!("直写: OK ({})", path.display()),
+                Err(e) => println!("直写失败: {e}"),
+            }
+        }
+        Err(e) => println!("打开失败: {e}"),
+    }
     ExitCode::SUCCESS
 }
 
@@ -562,8 +736,7 @@ fn cmd_ia2_test() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_face_test(path: Option<&str>) -> ExitCode {
-    let Some(path) = path else {
+fn cmd_face_test(path: Option<&str>) -> ExitCode {    let Some(path) = path else {
         eprintln!("用法: input-tip-ng --face-test <图片路径>");
         return ExitCode::from(2);
     };
@@ -573,7 +746,7 @@ fn cmd_face_test(path: Option<&str>) -> ExitCode {
             windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
         );
     }
-    println!("{}", face::diag(path, 32));
+    println!("{}", skin::image::diag(path, 32));
     ExitCode::SUCCESS
 }
 
@@ -624,14 +797,56 @@ fn cmd_probe() -> ExitCode {
     unsafe {
         let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
         let proc_name = process::name(fg).unwrap_or_else(|| "<未知>".to_string());
+        let host = process::host();
+        let bits = process::bitness_of_window(fg);
+        println!(
+            "前台位宽: {}（宿主 {}）{}",
+            bits.map(|b| b.label()).unwrap_or("未知"),
+            host.label(),
+            match bits {
+                Some(b) if b != host => "——注入不可用，会退回 UIA/鼠标",
+                _ => "",
+            }
+        );
         let state = ime::detect(fg);
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(fg);
         println!("前台进程: {proc_name} (hwnd={}, dpi={})", fg.0 as isize, dpi);
+        // 注入为什么没生效，这一行直接回答（腾讯系多个程序是 32 位 + 自绘光标，
+        // 以前只能靠翻 caret 日志里有没有 src=inject 反推）
+        let verdict = inject::verdict_of(&proc_name);
+        println!(
+            "注入判定: {}（{}）",
+            if verdict.allowed() { "允许" } else { "不允许" },
+            verdict.label()
+        );
+        let listed = inject::allowed_list();
+        if !inject::switch_on() {
+            println!("注入名单: 开关关闭（enabled=false）");
+        } else if listed.first().map(|s| s.as_str()) == Some("*") {
+            println!("注入名单: 全部（config.ini 里写了 exes=*）");
+        } else {
+            println!("注入名单: {} 个 — {}", listed.len(), listed.join(","));
+        }
         println!("探测原始值: {}", ime::probe(fg));
         println!("判定状态: {}", state.key());
         println!("线程 UI 信息: {}", caret::probe());
         println!("IA2 详情: {}", caret::ia2_probe());
         println!("UIA 详情: {}", caret::uia_probe());
+        // 机器人皮肤：把内部状态摊出来（表情是时间驱动的，出问题时要看得见）
+        {
+            let cfg = config::AppConfig::load_quiet();
+            if matches!(cfg.renderer(cfg.skin_pack().as_ref()), config::Renderer::Robot) {
+                let p = skin::robot::current_pose();
+                println!(
+                    "机器人: 心情={} 开合={:.2} 转头={:+.2} 俯仰={:+.2} 下移={:.2}",
+                    skin::robot::current_mood(),
+                    p.open,
+                    p.yaw,
+                    p.pitch,
+                    p.drop
+                );
+            }
+        }
         match caret::rect() {
             Some(c) => println!(
                 "caret: 屏幕坐标 ({}, {}) 尺寸 {}x{}",

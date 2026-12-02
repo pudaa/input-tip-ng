@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 
-use crate::config::AppConfig;
+use crate::config::{Anchor, AppConfig, Renderer};
 
 const NAV_W: f32 = 176.0;
 const PAD: f32 = 28.0;
@@ -42,7 +42,8 @@ const WARN: u32 = 0xB45309;
 enum Kind {
     Nav(usize),
     Toggle,
-    Slider { min: f32, max: f32 },
+    /// 滑块：step 决定拖动的量化精度（0.5 就是半像素级）
+    Slider { min: f32, max: f32, step: f32 },
     /// 分段选择：options = [(写进配置的值, 显示名)]
     Choice { options: &'static [(&'static str, &'static str)] },
     /// 行尾的行动按钮（预览 / 打开文件 / 打开目录）
@@ -67,7 +68,18 @@ enum Action {
 }
 
 const FOLLOW_OPTIONS: &[(&str, &str)] = &[("auto", "自动"), ("caret", "光标"), ("mouse", "鼠标")];
-const SKIN_OPTIONS: &[(&str, &str)] = &[("text", "文字"), ("image", "图片")];
+const SKIN_OPTIONS: &[(&str, &str)] =
+    &[("text", "文字"), ("dot", "圆点"), ("image", "图片"), ("robot", "机器人")];
+/// below/above 的水平对齐：默认按字符格居中，left 贴插入点（与字号无关）
+const ALIGN_OPTIONS: &[(&str, &str)] =
+    &[("center", "居中"), ("left", "左缘"), ("right", "右缘")];
+/// 落点：贴光标哪一侧。below 配合圆点是最不打扰的一套
+const ANCHOR_OPTIONS: &[(&str, &str)] = &[
+    ("right", "右侧"),
+    ("below", "下方"),
+    ("above", "上方"),
+    ("left", "左侧"),
+];
 /// 停留时间：-1 = 永不渐隐
 const HIDE_OPTIONS: &[(&str, &str)] =
     &[("-1", "永不"), ("1000", "1s"), ("2500", "2.5s"), ("4000", "4s"), ("6000", "6s")];
@@ -115,22 +127,27 @@ fn factories() -> Option<(ID2D1Factory, IDWriteFactory)> {
     })
 }
 
+/// 显示「当前值」一律走 effective：皮肤包改了参数，界面也得跟着显示真实值
 fn num(cfg: &AppConfig, section: &str, key: &str, def: f32) -> f32 {
-    cfg.ini
-        .get(section, key)
+    cfg.effective(section, key)
         .and_then(|v| v.trim().parse::<f32>().ok())
         .unwrap_or(def)
 }
 
 fn flag(cfg: &AppConfig, section: &str, key: &str) -> bool {
-    cfg.ini
-        .get(section, key)
+    cfg.effective(section, key)
         .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
         .unwrap_or(false)
 }
 
 fn set_num(cfg: &mut AppConfig, section: &str, key: &str, value: f32) {
-    cfg.ini.set(section, key, &format!("{:.0}", value));
+    // 整数滑块照旧写整数，半像素档位保留一位小数
+    let text = if (value - value.round()).abs() < 0.01 {
+        format!("{:.0}", value)
+    } else {
+        format!("{:.1}", value)
+    };
+    cfg.ini.set(section, key, &text);
     let _ = cfg.save();
 }
 
@@ -145,27 +162,34 @@ fn page_items(page: usize, cfg: &AppConfig) -> Vec<Row> {
     match page {
         0 => vec![
             ("autostart", "enabled", "开机自启", Kind::Toggle),
-            ("app", "idle_limit_ms", "静止多久后收起", Kind::Slider { min: 300.0, max: 4000.0 }),
-            ("app", "poll_interval_ms", "空闲轮询间隔", Kind::Slider { min: 10.0, max: 100.0 }),
+            ("app", "idle_limit_ms", "静止多久后收起", Kind::Slider { min: 300.0, max: 4000.0, step: 1.0 }),
+            ("app", "poll_interval_ms", "空闲轮询间隔", Kind::Slider { min: 10.0, max: 100.0, step: 1.0 }),
         ],
-        // 外观：内容来源决定下面显示哪一组参数（图片模式没有字号圆角）
+        // 外观：内容来源决定下面显示哪一组参数（三种形态各有自己的尺寸参数）
         1 => {
-            let image = cfg
-                .ini
-                .get("symbol", "skin")
-                .map(|v| v.eq_ignore_ascii_case("image"))
-                .unwrap_or(false);
+            let pack = cfg.skin_pack();
+            let renderer = cfg.renderer(pack.as_ref());
             let mut rows = vec![("symbol", "skin", "内容来源", Kind::Choice { options: SKIN_OPTIONS })];
-            if image {
-                rows.push(("symbol", "image_size", "图片边长（像素）", Kind::Slider { min: 12.0, max: 64.0 }));
-                rows.push(("symbol", "image_dir", "图片目录（放 cn.png / en.gif…）",
-                           Kind::Button { action: Action::PickImageDir, text: "选择…" }));
-            } else {
-                rows.push(("symbol", "size", "字号（磅）", Kind::Slider { min: 8.0, max: 24.0 }));
-                rows.push(("symbol", "corner", "圆角", Kind::Slider { min: 0.0, max: 12.0 }));
+            match renderer {
+                Renderer::Image => {
+                    rows.push(("symbol", "image_size", "图片边长（像素）", Kind::Slider { min: 12.0, max: 64.0, step: 1.0 }));
+                    rows.push(("symbol", "image_dir", "图片目录（放 cn.png / en.gif…）",
+                               Kind::Button { action: Action::PickImageDir, text: "选择…" }));
+                }
+                Renderer::Dot => {
+                    rows.push(("symbol", "dot_size", "圆点直径", Kind::Slider { min: 4.0, max: 28.0, step: 1.0 }));
+                }
+                Renderer::Robot => {
+                    rows.push(("symbol", "robot_size", "机器人边长", Kind::Slider { min: 12.0, max: 48.0, step: 1.0 }));
+                }
+                Renderer::Chip => {
+                    rows.push(("symbol", "size", "字号（磅）", Kind::Slider { min: 8.0, max: 24.0, step: 1.0 }));
+                    rows.push(("symbol", "corner", "圆角", Kind::Slider { min: 0.0, max: 12.0, step: 1.0 }));
+                }
             }
-            rows.push(("symbol", "opacity", "不透明度", Kind::Slider { min: 30.0, max: 100.0 }));
-            rows.push(("symbol", "switch_ms", "切换过渡（ms，0=立即）", Kind::Slider { min: 0.0, max: 300.0 }));
+            rows.push(("symbol", "opacity", "不透明度", Kind::Slider { min: 30.0, max: 100.0, step: 1.0 }));
+            rows.push(("symbol", "animate", "过渡动画", Kind::Toggle));
+            rows.push(("symbol", "switch_ms", "切换过渡（ms，0=立即）", Kind::Slider { min: 0.0, max: 300.0, step: 1.0 }));
             rows.push(("", "", "预览提示牌", Kind::Button { action: Action::Preview, text: "显示 3 秒" }));
             rows
         }
@@ -179,14 +203,31 @@ fn page_items(page: usize, cfg: &AppConfig) -> Vec<Row> {
             ("symbol", "bg.KR", "韩文", Kind::Swatches),
         ],
         // 跟随：位置与动效参数，都是最近常调的
-        3 => vec![
-            ("symbol", "follow", "跟随方式", Kind::Choice { options: FOLLOW_OPTIONS }),
-            ("symbol", "offset_x", "光标右缘间距", Kind::Slider { min: -20.0, max: 40.0 }),
-            ("symbol", "mouse_offset_x", "鼠标右缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
-            ("symbol", "mouse_offset_y", "鼠标下缘间距", Kind::Slider { min: 0.0, max: 40.0 }),
-            ("symbol", "jitter_px", "抖动死区（像素）", Kind::Slider { min: 0.0, max: 6.0 }),
-            ("symbol", "hide_delay_ms", "停留时间", Kind::Choice { options: HIDE_OPTIONS }),
-        ],
+        3 => {
+            let anchor = Anchor::parse(
+                cfg.effective("symbol", "anchor").as_deref().unwrap_or("right"),
+            );
+            let mut rows = vec![
+                ("symbol", "follow", "跟随方式", Kind::Choice { options: FOLLOW_OPTIONS }),
+                ("symbol", "anchor", "落点", Kind::Choice { options: ANCHOR_OPTIONS }),
+            ];
+            // 右侧用「右缘间距」，其余三向用「与光标的间距 + 横向微调」
+            if anchor == Anchor::Right {
+                rows.push(("symbol", "offset_x", "光标右缘间距", Kind::Slider { min: -20.0, max: 40.0, step: 1.0 }));
+            } else {
+                // 水平对齐只对上下锚点有意义（左右锚点的另一轴是垂直的）
+                if matches!(anchor, Anchor::Below | Anchor::Above) {
+                    rows.push(("symbol", "anchor_align", "水平对齐", Kind::Choice { options: ALIGN_OPTIONS }));
+                }
+                rows.push(("symbol", "anchor_gap", "与光标的间距", Kind::Slider { min: 0.0, max: 24.0, step: 0.5 }));
+                rows.push(("symbol", "anchor_shift", "横向微调", Kind::Slider { min: -24.0, max: 24.0, step: 0.5 }));
+            }
+            rows.push(("symbol", "mouse_offset_x", "鼠标右缘间距", Kind::Slider { min: 0.0, max: 40.0, step: 1.0 }));
+            rows.push(("symbol", "mouse_offset_y", "鼠标下缘间距", Kind::Slider { min: 0.0, max: 40.0, step: 1.0 }));
+            rows.push(("symbol", "jitter_px", "抖动死区（像素）", Kind::Slider { min: 0.0, max: 6.0, step: 1.0 }));
+            rows.push(("symbol", "hide_delay_ms", "停留时间", Kind::Choice { options: HIDE_OPTIONS }));
+            rows
+        }
         // 规则：怎么拿到光标（推算 / 注入）+ 几个行动按钮
         _ => vec![
             ("caret", "estimate", "网页输入框推算光标", Kind::Toggle),
@@ -252,7 +293,7 @@ pub fn layout_dump(page: usize, w_dip: f32, cfg: &AppConfig) -> String {
         let value = if item.key.is_empty() {
             String::new()
         } else {
-            cfg.ini.get(item.section, item.key).unwrap_or("").to_string()
+            cfg.effective(item.section, item.key).unwrap_or_default()
         };
         out.push_str(&format!(
             "{kind} 「{}」x={:.0}..{:.0} y={:.0}..{:.0} 当前值={value:?}\n",
@@ -415,10 +456,15 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
                         }
                     }
                 }
-                Kind::Slider { min, max } => {
+                Kind::Slider { min, max, step } => {
                     let value = num(&state.cfg, item.section, item.key, min).clamp(min, max);
                     draw_text(&dw, &rt, item.label, r.left, r.top, 14.0, TEXT);
-                    draw_text(&dw, &rt, &format!("{:.0}", value), r.right - 48.0, r.top, 14.0, MUTED);
+                    let shown = if step < 1.0 {
+                        format!("{value:.1}")
+                    } else {
+                        format!("{value:.0}")
+                    };
+                    draw_text(&dw, &rt, &shown, r.right - 48.0, r.top, 14.0, MUTED);
                     let track_y = r.top + 28.0;
                     let track_w = r.right - r.left - 8.0;
                     fill_round(
@@ -438,12 +484,8 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
                 }
                 Kind::Choice { options } => {
                     draw_text(&dw, &rt, item.label, r.left, r.top + 6.0, 14.0, TEXT);
-                    let current = state
-                        .cfg
-                        .ini
-                        .get(item.section, item.key)
-                        .unwrap_or("")
-                        .to_string();
+                    let current =
+                        state.cfg.effective(item.section, item.key).unwrap_or_default();
                     for (i, seg) in choice_rects(r, options.len()).iter().enumerate() {
                         let (value, name) = options[i];
                         let selected = current.eq_ignore_ascii_case(value)
@@ -495,7 +537,9 @@ pub fn paint(hwnd: HWND, state: &mut crate::ui::State) {
                     draw_text(&dw, &rt, text, b.left + label_pad(&b, text), b.top + 4.0, 13.0, ACCENT);
                     // 这类行有个「当前值」（比如图片目录），缩略画在标签下面
                     if !item.key.is_empty() {
-                        let value = state.cfg.ini.get(item.section, item.key).unwrap_or("");
+                        let value =
+                            state.cfg.effective(item.section, item.key).unwrap_or_default();
+                        let value = value.as_str();
                         let shown = elide(value, 34);
                         let color = if value.is_empty() { MUTED } else { MUTED };
                         let text = if value.is_empty() { "未选择".to_string() } else { shown };
@@ -533,10 +577,13 @@ pub fn on_mouse(
         if msg == 0x0200 || pressed {
             let items = VIEW.with(|v| v.borrow().items.clone());
             if let Some(item) = items.get(idx) {
-                if let Kind::Slider { min, max } = item.kind {
+                if let Kind::Slider { min, max, step } = item.kind {
                     let r = rect_f(&item.rect);
                     let ratio = ((x as f32 - r.left) / (r.right - r.left)).clamp(0.0, 1.0);
-                    let value = (min + (max - min) * ratio).round();
+                    // 按 step 量化：半像素的档位要真的能停在 -5.5 上，不能被 round 掉
+                    let step = if step > 0.0 { step } else { 1.0 };
+                    let value = ((min + (max - min) * ratio) / step).round() * step;
+                    let value = value.clamp(min, max);
                     set_num(&mut state.cfg, item.section, item.key, value);
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);

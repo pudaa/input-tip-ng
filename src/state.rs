@@ -12,6 +12,16 @@ pub enum InputState {
     Kr,
 }
 
+/// 固定顺序的六个状态：托盘提示、设置页、诊断输出都按这个顺序走
+pub const ALL: [InputState; 6] = [
+    InputState::Cn,
+    InputState::En,
+    InputState::Caps,
+    InputState::Us,
+    InputState::Jp,
+    InputState::Kr,
+];
+
 impl InputState {
     /// 配置键与日志里使用的短名
     pub fn key(self) -> &'static str {
@@ -35,5 +45,10 @@ impl InputState {
             "KR" => Some(InputState::Kr),
             _ => None,
         }
+    }
+
+    /// 按 [`ALL`] 的下标取状态（窗口消息里只传一个整数的场合用）
+    pub fn from_index(index: usize) -> Option<InputState> {
+        ALL.get(index).copied()
     }
 }

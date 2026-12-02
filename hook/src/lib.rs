@@ -280,6 +280,22 @@ fn already_targeted(hwnd_value: isize) -> bool {
     }
 }
 
+/// 换掉窗口过程，返回原来的那个。
+///
+/// `SetWindowLongPtrW` 在 32 位目标上其实是 `SetWindowLongW`：参数与返回值都是
+/// `i32`，到 `isize` 得自己转。包一层，调用处就不用按位宽分叉了。
+#[cfg(target_pointer_width = "64")]
+unsafe fn swap_wndproc(hwnd: HWND, new: isize) -> isize {
+    unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new) }
+}
+
+#[cfg(target_pointer_width = "32")]
+unsafe fn swap_wndproc(hwnd: HWND, new: isize) -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::SetWindowLongW;
+    // 32 位下 LONG_PTR 就是 LONG，截断是定义上正确的
+    unsafe { SetWindowLongW(hwnd, GWLP_WNDPROC, new as i32) as isize }
+}
+
 /// 宿主注入后调用：子类化目标窗口（同一进程的每个顶层窗口各调一次）
 #[unsafe(no_mangle)]
 pub extern "system" fn ITNGStart(hwnd_value: usize) -> i32 {
@@ -299,7 +315,7 @@ pub extern "system" fn ITNGStart(hwnd_value: usize) -> i32 {
         if NTARGETS >= MAX_TARGETS {
             return -3;
         }
-        let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, subclass_proc as usize as isize);
+        let old = swap_wndproc(hwnd, subclass_proc as usize as isize);
         if old == 0 {
             return -2;
         }
@@ -316,7 +332,7 @@ pub extern "system" fn ITNGStop() -> i32 {
         for i in 0..NTARGETS {
             let (hwnd, old) = TARGETS[i];
             if hwnd != 0 && old != 0 {
-                let _ = SetWindowLongPtrW(HWND(hwnd as *mut c_void), GWLP_WNDPROC, old);
+                let _ = swap_wndproc(HWND(hwnd as *mut c_void), old);
             }
             TARGETS[i] = (0, 0);
         }

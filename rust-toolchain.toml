@@ -1,4 +1,5 @@
 [toolchain]
 channel = "stable"
 components = ["rustfmt", "clippy"]
-targets = ["x86_64-pc-windows-msvc"]
+# 钩子 DLL 要编两份：x64 给 64 位目标，i686 给 32 位目标（QQ、旧版微信这类）
+targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc"]

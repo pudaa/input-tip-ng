@@ -10,9 +10,38 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::state::InputState;
+
+/// 内置的默认注入名单：这些程序自绘光标，只有 TSF 那条路能拿到真插入点。
+///
+/// **放在代码里，不放进 config.ini**。原因见交接文档 7.2：默认值只补「缺失的键」，
+/// 往默认列表里加一项对已存在的配置永远无效 —— `QQ.exe` 就是这么被漏掉的。
+/// 现在判定是「内置 ∪ 用户追加 − 排除」，以后在这里加一项，所有老配置立刻跟上。
+///
+/// 想去掉其中某一项，用 `[inject] exes_exclude`；从 config.ini 的 `exes` 里删是没用的
+/// （那条现在只表示「额外还要注入的」）。
+pub const BUILTIN_INJECT_EXES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "Code.exe",
+    "Cursor.exe",
+    "Typora.exe",
+    "WorkBuddy.exe",
+    // 新版本改名成 WorkBuddy-app.exe（12-01 实测前台就是它，旧名字那条收不到）
+    "WorkBuddy-app.exe",
+    "DSH-Web.exe",
+    "Weixin.exe",
+    "WeChat.exe",
+    "QQ.exe",
+    "DingTalk.exe",
+    "Feishu.exe",
+    "Notion.exe",
+    "Obsidian.exe",
+    "Slack.exe",
+    "Teams.exe",
+];
 
 /// 默认配置项（唯一来源）：首次运行时写入，之后只补齐缺失键
 const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
@@ -37,6 +66,19 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("symbol", "offset_y", "-20"),
     // caret = 跟随文本光标；mouse = 跟随鼠标右下角；auto = 有真光标跟光标、否则跟鼠标
     ("symbol", "follow", "auto"),
+    // 落点：right（光标右缘，现状）/ below / above / left。
+    // below 配合圆点就是「最简」那套：贴着光标正下方，不挡字
+    ("symbol", "anchor", "right"),
+    // below / above / left 时沿锚点方向的间距，以及另一根轴上的微调（DIP）
+    ("symbol", "anchor_gap", "4"),
+    ("symbol", "anchor_shift", "0"),
+    // below / above 时沿水平轴怎么对齐：center（按字符格居中）/ left（贴插入点）/ right
+    ("symbol", "anchor_align", "center"),
+    // 圆点直径（DIP），仅 skin=dot
+    ("symbol", "dot_size", "10"),
+    ("symbol", "robot_size", "22"),
+    // 关掉后不做淡入淡出与交叉淡化，直接切换（有人就是不喜欢动效）
+    ("symbol", "animate", "true"),
     // 鼠标模式的偏移：贴着指针右下角，太大就会和指针「拆成两组」
     ("symbol", "mouse_offset_x", "12"),
     ("symbol", "mouse_offset_y", "12"),
@@ -83,8 +125,11 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("caret", "estimate", "true"),
     // 注入式光标读取：默认关闭（需要签名后才建议开）
     ("inject", "enabled", "true"),
-    // 需要注入的应用：只有 Chromium 系（自绘光标）才用得上 TSF，其余进程不必付这个成本
-    ("inject", "exes", "chrome.exe,msedge.exe,Code.exe,Cursor.exe,Typora.exe,WorkBuddy.exe,DSH-Web.exe,Weixin.exe,WeChat.exe,QQ.exe,DingTalk.exe,Feishu.exe,Notion.exe,Obsidian.exe,Slack.exe,Teams.exe"),
+    // 额外要注入的应用（内置名单在代码里，见 BUILTIN_INJECT_EXES）。
+    // 单个 `*` 表示「所有程序都注入」；留空表示只用内置名单。
+    ("inject", "exes", ""),
+    // 排除：命中这里的进程一律不注入，优先级高于内置名单与 exes
+    ("inject", "exes_exclude", ""),
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -189,6 +234,16 @@ fn default_ini() -> Ini {
     ini
 }
 
+/// 配置文件位置。默认在数据目录里；`ITNG_CONFIG` 可以指到别处 ——
+/// 像素基线（--baseline）用它挂一份固定的 fixture，免得「今天调了字号」
+/// 把回归网弄红，也让皮肤包的独立配置有地方落。
+fn config_path() -> PathBuf {
+    match std::env::var_os("ITNG_CONFIG") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => crate::log::root_dir().join("config.ini"),
+    }
+}
+
 pub fn parse_color(v: &str) -> Option<u32> {
     let s = v.trim();
     let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
@@ -201,6 +256,82 @@ pub enum FollowMode {
     Caret,
     Mouse,
     Auto,
+}
+
+/// 提示牌相对光标的落点
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Anchor {
+    /// 光标右缘、垂直居中（现状）
+    Right,
+    /// 光标正下方居中
+    Below,
+    /// 光标正上方居中
+    Above,
+    /// 光标左缘
+    Left,
+}
+
+impl Anchor {
+    pub fn parse(v: &str) -> Anchor {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "below" | "bottom" => Anchor::Below,
+            "above" | "top" => Anchor::Above,
+            "left" => Anchor::Left,
+            _ => Anchor::Right,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Anchor::Right => "right",
+            Anchor::Below => "below",
+            Anchor::Above => "above",
+            Anchor::Left => "left",
+        }
+    }
+}
+
+/// below / above 时，图标沿水平轴怎么对齐光标。
+///
+/// 为什么需要它：拿到的 caret 矩形常常是「字符格」而不是细插入点（汉字 11 磅约有
+/// 11~15px 宽），按格居中会偏 5~7px，而这个偏移随字号变。选 `left` 就贴插入点，
+/// 与字号无关。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Center,
+    Left,
+    Right,
+}
+
+impl Align {
+    pub fn parse(v: &str) -> Align {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "left" => Align::Left,
+            "right" => Align::Right,
+            _ => Align::Center,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Align::Center => "center",
+            Align::Left => "left",
+            Align::Right => "right",
+        }
+    }
+}
+
+/// 内容渲染器：决定像素是怎么来的。加一种形态就在 skin 里加一个实现。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renderer {
+    /// 圆角块 + 文字
+    Chip,
+    /// 纯色圆点（圆角拉满）
+    Dot,
+    /// 用户素材（PNG / GIF）
+    Image,
+    /// 矢量机器人（表情状态机）
+    Robot,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +358,22 @@ pub struct SymbolTheme {
     pub image_size: f32,
     /// 图片目录：按状态名找素材
     pub image_dir: Option<String>,
+    /// 落点
+    pub anchor: Anchor,
+    /// below / above / left 的间距（DIP，可用半像素）
+    pub anchor_gap: f32,
+    /// 另一根轴上的微调（DIP，可用半像素）
+    pub anchor_shift: f32,
+    /// below / above 的水平对齐
+    pub anchor_align: Align,
+    /// 圆点直径（DIP）
+    pub dot_size: f32,
+    /// 机器人边长（DIP）。眼睛按边长的比例画，所以这个值就是「脸有多大」
+    pub robot_size: f32,
+    /// 是否做淡入淡出与交叉淡化
+    pub animate: bool,
+    /// 内容来源的原始值：text / dot / image / 皮肤包目录名
+    pub skin: String,
 }
 
 /// 一个状态要显示的内容。文字与图片走同一套呈现管线（淡入淡出/交叉淡化/定位），
@@ -235,12 +382,190 @@ pub struct SymbolTheme {
 pub enum Look {
     Text { text: String, bg: u32 },
     Image { path: String },
+    /// 纯色圆点：只留配色，不留字
+    Dot { bg: u32 },
+    /// 矢量机器人：`ink` 是眼睛颜色（按状态取）
+    Robot { ink: u32 },
+}
+
+/// 一个用户皮肤包：`<skins>/<目录名>/` 下有 `skin.ini`（可选素材）。
+///
+/// 注册方式就是「放一个目录」：不需要 DLL、不需要改代码。
+#[derive(Debug, Clone)]
+pub struct SkinPack {
+    /// 目录名，也是写进 `[symbol] skin=` 的值
+    pub id: String,
+    /// 给人看的名字，来自 `[skin] name`
+    pub name: String,
+    pub dir: PathBuf,
+    ini: Ini,
+}
+
+impl SkinPack {
+    pub fn renderer_name(&self) -> Option<&str> {
+        self.ini.get("skin", "renderer")
+    }
+}
+
+/// 皮肤包目录：配置文件旁边的 `skins/`。
+///
+/// 放在数据目录而不是 exe 旁边，是为了守住「数据只写 %LOCALAPPDATA%」这条；
+/// 同时 `ITNG_CONFIG` 指到别处时，皮肤也跟着指过去 —— 基线测试就靠这个隔离。
+pub fn skins_root() -> PathBuf {
+    config_path()
+        .parent()
+        .map(|d| d.join("skins"))
+        .unwrap_or_else(|| PathBuf::from("skins"))
+}
+
+/// 扫一遍皮肤目录（没有就返回空；出错不报，皮肤是可选功能）
+pub fn list_skins() -> Vec<SkinPack> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(skins_root()) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(dir.join("skin.ini")) else {
+            continue;
+        };
+        let id = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ini = Ini::parse(&text);
+        let name = ini.get("skin", "name").unwrap_or(&id).trim().to_string();
+        out.push(SkinPack { id, name, dir, ini });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+pub fn find_skin(name: &str) -> Option<SkinPack> {
+    list_skins().into_iter().find(|p| p.id.eq_ignore_ascii_case(name.trim()))
+}
+
+/// 在目录里按状态名找素材（CN → cn.png / CN.png / cn.gif …）
+fn find_image_in(dir: &Path, state: InputState) -> Option<String> {
+    let key = state.key();
+    for name in [key.to_ascii_lowercase(), key.to_string()] {
+        for ext in ["png", "gif", "ico", "jpg", "webp"] {
+            for e in [ext.to_string(), ext.to_ascii_uppercase()] {
+                let path = dir.join(format!("{name}.{e}"));
+                if path.is_file() {
+                    return Some(path.display().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 注入判定的结果：既回答「允不允许」，也回答「凭什么」。
+///
+/// 排障时要能直接看出「为什么这个程序没有 src=inject」。QQ 那次就是全靠猜，
+/// 翻日志才发现是名单里没它 —— 以后 --probe 会直接打印这一行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InjectVerdict {
+    /// [inject] enabled=false
+    Disabled,
+    /// 命中 exes_exclude
+    Excluded,
+    /// 内置名单（BUILTIN_INJECT_EXES）
+    Builtin,
+    /// 用户追加（[inject] exes）
+    Custom,
+    /// exes 里写了 *
+    AllowAll,
+    /// 哪一份都没列
+    NotListed,
+}
+
+impl InjectVerdict {
+    pub fn allowed(self) -> bool {
+        matches!(self, Self::Builtin | Self::Custom | Self::AllowAll)
+    }
+
+    /// 中文短语，直接进日志与终端
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "开关关闭",
+            Self::Excluded => "在排除名单里",
+            Self::Builtin => "内置名单",
+            Self::Custom => "自定名单",
+            Self::AllowAll => "全部（exes=*）",
+            Self::NotListed => "未列入",
+        }
+    }
+}
+
+/// 注入白名单的快照：每 2 秒从磁盘重读一次（inject::cached_switch），
+/// 这里只做一次解析，判定本身不碰磁盘。
+#[derive(Debug, Clone, Default)]
+pub struct InjectRules {
+    enabled: bool,
+    /// 用户额外追加的进程
+    extra: Vec<String>,
+    /// 排除的进程，优先级最高
+    exclude: Vec<String>,
+    /// exes 里写了单个 `*`
+    allow_all: bool,
+}
+
+impl InjectRules {
+    pub fn verdict(&self, proc_name: &str) -> InjectVerdict {
+        if !self.enabled {
+            return InjectVerdict::Disabled;
+        }
+        let hit = |list: &[String]| list.iter().any(|e| e.eq_ignore_ascii_case(proc_name));
+        if hit(&self.exclude) {
+            return InjectVerdict::Excluded;
+        }
+        if hit(&self.extra) {
+            return InjectVerdict::Custom;
+        }
+        if self.allow_all {
+            return InjectVerdict::AllowAll;
+        }
+        if BUILTIN_INJECT_EXES.iter().any(|e| e.eq_ignore_ascii_case(proc_name)) {
+            return InjectVerdict::Builtin;
+        }
+        InjectVerdict::NotListed
+    }
+
+    /// 允许注入的进程总表（内置 ∪ 追加 − 排除），给 --probe / 日志看
+    pub fn allowed_list(&self) -> Vec<String> {
+        let mut out: Vec<String> = BUILTIN_INJECT_EXES.iter().map(|s| s.to_string()).collect();
+        for e in &self.extra {
+            if !out.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+                out.push(e.clone());
+            }
+        }
+        out.retain(|e| !self.exclude.iter().any(|x| x.eq_ignore_ascii_case(e)));
+        out
+    }
+
+    pub fn allow_all(&self) -> bool {
+        self.allow_all
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub path: PathBuf,
     pub ini: Ini,
+    /// 用户在 config.ini 里真正写过的键（小写 section/key）。
+    ///
+    /// 用来区分「默认值」和「用户选择」：皮肤包提供的观感可以被用户显式写的键压过，
+    /// 但不能被一份「把默认值全写进去」的旧配置压过。
+    explicit: std::collections::HashSet<(String, String)>,
 }
 
 impl AppConfig {
@@ -253,17 +578,24 @@ impl AppConfig {
     /// 只读加载：缺失键只在内存里补默认值，不写盘。
     /// 常驻进程用它热加载 —— 写盘会改文件时间，热加载会被自己的写入反复触发。
     pub fn load_quiet() -> Self {
-        let path = crate::log::root_dir().join("config.ini");
+        let path = config_path();
         let mut ini = match fs::read_to_string(&path) {
             Ok(text) => Ini::parse(&text),
             Err(_) => default_ini(),
         };
+        // 先把「文件里真有的键」记下来，再补默认值 —— 否则分不出用户改过什么
+        let mut explicit = std::collections::HashSet::new();
+        for section in ini.sections() {
+            for (k, _) in &section.entries {
+                explicit.insert((section.name.to_ascii_lowercase(), k.to_ascii_lowercase()));
+            }
+        }
         for (section, key, value) in DEFAULT_ENTRIES {
             if ini.get(section, key).is_none() {
                 ini.set(section, key, value);
             }
         }
-        AppConfig { path, ini }
+        AppConfig { path, ini, explicit }
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -271,6 +603,21 @@ impl AppConfig {
             fs::create_dir_all(dir)?;
         }
         fs::write(&self.path, self.ini.render())
+    }
+
+    /// 用户是否在 config.ini 里显式写过这个键
+    pub fn is_explicit(&self, section: &str, key: &str) -> bool {
+        self.explicit
+            .contains(&(section.to_ascii_lowercase(), key.to_ascii_lowercase()))
+    }
+
+    /// 某个键的生效值（含皮肤包覆盖）。
+    ///
+    /// 设置页显示「当前值」必须用这个：皮肤包里把 `dot_size` 改成 12，
+    /// 界面还照着全局默认显示 10 的话，一拖滑块就悄悄改了皮肤的效果。
+    pub fn effective(&self, section: &str, key: &str) -> Option<String> {
+        let pack = self.skin_pack();
+        self.value(pack.as_ref(), section, key)
     }
 
     pub fn autostart_enabled(&self) -> bool {
@@ -325,32 +672,77 @@ impl AppConfig {
             .clamp(10, 1000)
     }
 
+    /// 当前生效的皮肤包（`[symbol] skin` 指向 skins 目录下的某个包）。
+    ///
+    /// 三个内置值 text / dot / image 不算包；其余值按目录名去找。
+    pub fn skin_pack(&self) -> Option<SkinPack> {
+        let name = self.ini.get("symbol", "skin")?.trim().to_string();
+        if name.is_empty() || matches!(name.to_ascii_lowercase().as_str(), "text" | "dot" | "image") {
+            return None;
+        }
+        find_skin(&name)
+    }
+
+    /// 生效的渲染器。皮肤包可以自己声明 renderer（`[skin] renderer=dot`），
+    /// 声明了就听它的，否则看 `[symbol] skin` 的值。
+    pub fn renderer(&self, pack: Option<&SkinPack>) -> Renderer {
+        let declared = pack
+            .and_then(|p| p.ini.get("skin", "renderer"))
+            .map(|v| v.trim().to_string())
+            .or_else(|| self.value(pack, "symbol", "skin"));
+        match declared.unwrap_or_else(|| "text".into()).trim().to_ascii_lowercase().as_str() {
+            "dot" => Renderer::Dot,
+            "image" => Renderer::Image,
+            "robot" => Renderer::Robot,
+            _ => Renderer::Chip,
+        }
+    }
+
+    /// 取一个键的生效值：显式写的全局配置 > 皮肤包 > 默认值。
+    ///
+    /// 之所以要区分「显式」，是因为 `load()` 曾经把缺省键整份写进 config.ini，
+    /// 光看文件分不出哪个是用户选的。优先级这样定，用户改一个键就能压过皮肤包，
+    /// 不改就跟随皮肤包的观感。
+    fn value(&self, pack: Option<&SkinPack>, section: &str, key: &str) -> Option<String> {
+        if self.is_explicit(section, key) {
+            if let Some(v) = self.ini.get(section, key) {
+                return Some(v.to_string());
+            }
+        }
+        if let Some(p) = pack {
+            if let Some(v) = p.ini.get(section, key) {
+                return Some(v.to_string());
+            }
+        }
+        self.ini.get(section, key).map(str::to_string)
+    }
+
     pub fn symbol_theme(&self) -> SymbolTheme {
-        let num = |key: &str, def: f32| -> f32 {
-            self.ini
-                .get("symbol", key)
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .unwrap_or(def)
+        let pack = self.skin_pack();
+        let p = pack.as_ref();
+        let raw = |key: &str, def: &str| -> String {
+            self.value(p, "symbol", key).unwrap_or_else(|| def.to_string())
         };
+        let num = |key: &str, def: f32| -> f32 {
+            raw(key, "").trim().parse::<f32>().ok().unwrap_or(def)
+        };
+        let flag = |key: &str, def: bool| -> bool {
+            match raw(key, "").trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => true,
+                "false" | "0" | "no" | "off" => false,
+                _ => def,
+            }
+        };
+        let anchor = Anchor::parse(&raw("anchor", "right"));
         SymbolTheme {
-            enabled: self
-                .ini
-                .get("symbol", "enabled")
-                .map(|v| !(v.eq_ignore_ascii_case("false") || v == "0"))
-                .unwrap_or(true),
-            font: self.ini.get("symbol", "font").unwrap_or("霞鹜文楷等宽").to_string(),
+            enabled: flag("enabled", true),
+            font: raw("font", "霞鹜文楷等宽"),
             size: num("size", 11.0).clamp(6.0, 96.0),
             weight: num("weight", 500.0) as i32,
             opacity: num("opacity", 100.0).clamp(0.0, 100.0) as u8,
-            offset_x: num("offset_x", 0.0) as i32,
+            offset_x: num("offset_x", 8.0) as i32,
             offset_y: num("offset_y", -20.0) as i32,
-            follow: match self
-                .ini
-                .get("symbol", "follow")
-                .map(|v| v.trim().to_ascii_lowercase())
-                .unwrap_or_default()
-                .as_str()
-            {
+            follow: match raw("follow", "auto").trim().to_ascii_lowercase().as_str() {
                 "mouse" => FollowMode::Mouse,
                 "caret" => FollowMode::Caret,
                 _ => FollowMode::Auto,
@@ -362,74 +754,85 @@ impl AppConfig {
             corner: num("corner", 6.0).max(0.0),
             switch_ms: num("switch_ms", 90.0).clamp(0.0, 600.0) as u32,
             image_size: num("image_size", 24.0).clamp(8.0, 256.0),
-            image_dir: self
-                .ini
-                .get("symbol", "image_dir")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty()),
-            fg: self
-                .ini
-                .get("symbol", "fg")
-                .and_then(parse_color)
-                .unwrap_or(0xFFFFFF),
+            image_dir: Some(raw("image_dir", "")).filter(|v| !v.trim().is_empty()),
+            fg: parse_color(&raw("fg", "0xFFFFFF")).unwrap_or(0xFFFFFF),
+            anchor,
+            anchor_gap: num("anchor_gap", 4.0).clamp(-64.0, 64.0),
+            anchor_shift: num("anchor_shift", 0.0).clamp(-64.0, 64.0),
+            anchor_align: Align::parse(&raw("anchor_align", "center")),
+            dot_size: num("dot_size", 10.0).clamp(2.0, 64.0),
+            robot_size: num("robot_size", 22.0).clamp(10.0, 96.0),
+            animate: flag("animate", true),
+            skin: raw("skin", "text"),
         }
     }
 
     pub fn symbol_text(&self, state: InputState) -> String {
-        self.ini
-            .get("symbol", &format!("text.{}", state.key()))
-            .unwrap_or(state.key())
-            .to_string()
+        let pack = self.skin_pack();
+        self.value(pack.as_ref(), "symbol", &format!("text.{}", state.key()))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| state.key().to_string())
     }
 
-    /// 某个状态该画什么：`[symbol] skin=image` 且配了对应图片就用图片，
-    /// 否则（没配、解码失败前的兜底）还是文字
+    /// 某个状态该画什么：渲染器决定形态，配置决定内容。
+    ///
+    /// - chip（`skin=text`）：文字 + 底色；
+    /// - dot：只留底色，画一个可调直径的圆点；
+    /// - image：配了素材就用素材，没配就退回文字（不至于整块消失）。
     pub fn symbol_look(&self, state: InputState) -> Look {
-        let skin = self
-            .ini
-            .get("symbol", "skin")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| "text".to_string());
-        if skin == "image" {
-            let explicit = self
-                .ini
-                .get("symbol", &format!("image.{}", state.key()))
-                .map(|v| v.trim().to_string())
-                .unwrap_or_default();
-            if !explicit.is_empty() {
-                return Look::Image { path: explicit };
+        let pack = self.skin_pack();
+        match self.renderer(pack.as_ref()) {
+            Renderer::Dot => Look::Dot { bg: self.symbol_bg(state) },
+            // 机器人：眼睛用状态色。透明底，不画块 —— 它就是「两个眼睛」，不是牌子
+            Renderer::Robot => Look::Robot { ink: self.symbol_bg(state) },
+            Renderer::Image => {
+                if let Some(path) = self.image_for(pack.as_ref(), state) {
+                    return Look::Image { path };
+                }
+                Look::Text { text: self.symbol_text(state), bg: self.symbol_bg(state) }
             }
-            if let Some(found) = self.image_in_dir(state) {
-                return Look::Image { path: found };
+            Renderer::Chip => {
+                Look::Text { text: self.symbol_text(state), bg: self.symbol_bg(state) }
             }
         }
-        Look::Text { text: self.symbol_text(state), bg: self.symbol_bg(state) }
     }
 
-    /// 在 image_dir 里按状态名找素材（CN → cn.png / CN.png / cn.gif …）
-    fn image_in_dir(&self, state: InputState) -> Option<String> {
-        let dir = self
-            .ini
-            .get("symbol", "image_dir")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())?;
-        let key = state.key();
-        for name in [key.to_ascii_lowercase(), key.to_string()] {
-            for ext in ["png", "gif", "ico", "jpg", "webp"] {
-                for e in [ext.to_string(), ext.to_ascii_uppercase()] {
-                    let path = std::path::Path::new(&dir).join(format!("{name}.{e}"));
-                    if path.is_file() {
-                        return Some(path.display().to_string());
-                    }
-                }
-            }
+    /// 某个状态对应的图片：显式写了 `image.<状态>` 就用它，否则在图片目录里按名字找。
+    /// 相对路径优先按皮肤包目录解析 —— 皮肤包带着素材走，换机器不用改路径。
+    fn image_for(&self, pack: Option<&SkinPack>, state: InputState) -> Option<String> {
+        let raw = self.value(pack, "symbol", &format!("image.{}", state.key()))?;
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return Some(self.resolve_asset(pack, raw));
         }
-        None
+        let dir = pack
+            .map(|p| p.dir.clone())
+            .or_else(|| {
+                self.value(pack, "symbol", "image_dir")
+                    .map(|v| std::path::PathBuf::from(v.trim()))
+                    .filter(|p| !p.as_os_str().is_empty())
+            })?;
+        find_image_in(&dir, state)
+    }
+
+    fn resolve_asset(&self, pack: Option<&SkinPack>, path: &str) -> String {
+        let p = std::path::Path::new(path);
+        if p.is_absolute() {
+            return path.to_string();
+        }
+        if let Some(pk) = pack {
+            return pk.dir.join(p).display().to_string();
+        }
+        self.path
+            .parent()
+            .map(|d| d.join(p).display().to_string())
+            .unwrap_or_else(|| path.to_string())
     }
 
     pub fn symbol_bg(&self, state: InputState) -> u32 {
-        self.ini
-            .get("symbol", &format!("bg.{}", state.key()))
+        let pack = self.skin_pack();
+        self.value(pack.as_ref(), "symbol", &format!("bg.{}", state.key()))
+            .as_deref()
             .and_then(parse_color)
             .unwrap_or(0x808080)
     }
@@ -442,24 +845,43 @@ impl AppConfig {
             .unwrap_or(true)
     }
 
+    /// 注入白名单快照。语义：
+    ///
+    /// - `[inject] enabled` 总开关；
+    /// - `exes` 用户**追加**的进程（留空就是只用内置名单，不再是「空 = 全部允许」）；
+    /// - `exes` 写单个 `*` 表示全部允许（保留原来那个后门，只是改成显式写法）；
+    /// - `exes_exclude` 排除，优先级最高。
+    ///
+    /// 为什么改：默认值只补缺失键，所以「内置名单」放在 config.ini 里就永远追不上老配置
+    /// （`QQ.exe` 漏注入就是这么来的）。内置那份搬到代码里（BUILTIN_INJECT_EXES），
+    /// 判定改成并集，加一项立刻对所有配置生效。
+    pub fn inject_rules(&self) -> InjectRules {
+        let list = |key: &str| -> Vec<String> {
+            self.ini
+                .get("inject", key)
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let extra = list("exes");
+        let allow_all = extra.iter().any(|e| e == "*");
+        InjectRules {
+            enabled: self.inject_enabled(),
+            extra: if allow_all { Vec::new() } else { extra },
+            exclude: list("exes_exclude"),
+            allow_all,
+        }
+    }
+
     pub fn inject_enabled(&self) -> bool {
         self.ini
             .get("inject", "enabled")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(false)
-    }
-
-    /// 允许注入的进程（空 = 全部允许，仅在 inject.enabled=true 时生效）
-    pub fn inject_exes(&self) -> Vec<String> {
-        self.ini
-            .get("inject", "exes")
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// 黑名单：列进来的进程不显示

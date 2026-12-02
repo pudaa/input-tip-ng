@@ -17,8 +17,19 @@
 .vscode/
 *.swp
 
+# 部署备份（tools/build.ps1 统一放这里，只留最近 5 份）
+/.backup/
+# 早期手工部署散落的备份与坏构建
+/input-tip-ng.exe.broken-*
+/preview-base/
+/preview-new/
+/.trash-build/
+
 # 临时排查产物
 /.tmp/
+
+# 32 位探针单独编，产物不进仓库
+/tools/probe32/target/
 
 # 本地 agent 记忆/工作数据
 /.workbuddy/

@@ -42,12 +42,24 @@ InputTip 的 Rust 重写版。沿用「读当前输入法状态 → 在光标旁
 
 ## 构建
 
-前置：Rust stable（MSVC 目标）+ Visual Studio Build Tools。
+前置：Rust stable（MSVC 目标）+ Visual Studio Build Tools（要装 x86/x64 两套工具链）。
 
 ```bash
 cargo build --offline      # 本机已缓存依赖时可离线构建
 cargo build --release      # 产物体积优先
 ```
+
+钩子 DLL 要编两份（x64 + i686），`rust-toolchain.toml` 里已经声明了这两个 target，
+rustup 会按需安装。国内网络下加一句镜像会快很多：
+
+```bash
+RUSTUP_DIST_SERVER=https://rsproxy.cn rustup target add i686-pc-windows-msvc
+```
+
+构建脚本把钩子编到 `target\hookbuild\<三元组>\`（独立的 target 目录，避免和外层 cargo
+抢 `target/` 的锁）。以前放 `%TEMP%`，但工具会话是低完整性时子构建会在那里 `拒绝访问`，
+失败还被静默当成空 DLL 嵌进 exe —— 现在放在 `target/` 下；子构建失败而旧 DLL 还在时会
+沿用它并在构建输出里告警，不再写出一个注入全废的 exe。
 
 产物：target\debug\input-tip-ng.exe / target\release\input-tip-ng.exe。
 
@@ -62,9 +74,43 @@ input-tip-ng --check-autostart     检查自启状态并自愈（退出码 0 表
 input-tip-ng --exit                通知正在运行的实例退出
 input-tip-ng --probe               打印前台进程/状态/caret 探测详情（排障用）
 input-tip-ng --migrate <旧配置>    从旧版 InputTip 的 config.ini 迁移文字牌/白名单/运行参数
-input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌（可传多个状态交替刷新，如 CN,EN）
+input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次提示牌（可传多个状态交替刷新，如 CN,EN）
+input-tip-ng --skins               列出皮肤包与当前选择（放一个目录就是注册一个皮肤）
+input-tip-ng --baseline <目录>      记录各状态 × 四档 DPI 的像素基线（重构的验收网）
+input-tip-ng --baseline-check <目录> 重新渲染并与基线逐字节比对（一致退出 0，否则 1）
 input-tip-ng --version / --help
 ```
+
+## 像素基线（改渲染代码前先看这一节）
+
+现在有两套，各自对应一份固定配置：
+
+| fixture | 覆盖 | 快照 |
+| --- | --- | --- |
+| `tools/baseline/config.ini` | 文字牌 + 右缘锚点 | `tools/baseline/golden/` |
+| `tools/baseline/config-dot.ini` | 圆点（配色与直径来自皮肤包 `minimal-dot`）+ 下方锚点 | `tools/baseline/golden-dot/` |
+
+每套 28 帧：6 个状态 + 1 张图片探针，各 96/120/144/192 四档 DPI。清单里同时记了尺寸、
+落点与像素哈希 —— 「画的东西」和「摆在哪儿」都被钉住了。
+
+```
+$env:ITNG_CONFIG = "tools\baseline\config.ini"
+.\target\release\input-tip-ng.exe --baseline-check tools\baseline\golden
+
+$env:ITNG_CONFIG = "tools\baseline\config-dot.ini"
+.\target\release\input-tip-ng.exe --baseline-check tools\baseline\golden-dot
+```
+
+动渲染代码之前先跑一次确认全绿，改完再跑一次。差异会精确报到「哪个状态、哪档 DPI、
+是尺寸变了、内容变了、还是位置挪了」。要改的本来就是你该改的东西（比如圆点算法），
+就把对应那套重录一遍，并把 `manifest.txt` 的差异一起提交。
+
+两条已知限制：
+
+- **基线是本机的网**：字形栅格化随字体版本变化，换机器请重录（清单里记了 `font`/`size`，
+  对不上会先提示）。
+- **配置是 fixture，不是你的实际配置**：`ITNG_CONFIG` 指到别处就是为了不受日常调参影响。
+  改了 fixture 里影响外观的项（字号、圆角、字色、dot_size…）必须重录基线。
 
 ## 注入式光标（可选，默认关闭）
 
@@ -82,14 +128,35 @@ Chromium/Electron/Qt 不通过公开 API 暴露文本光标，公开的 UIA/MSAA
 ```ini
 [inject]
 enabled=true
-exes=chrome.exe,Code.exe
+exes=            ; 额外要注入的程序（留空就用内置名单）
+exes_exclude=    ; 排除，优先级最高
 ```
 
-- **注意**：未签名的 DLL 注入容易被杀软误报，且需要你信任目标进程。默认关闭，
-  只在明确列出的程序上启用；不列就完全不注入。
+- **注意**：未签名的 DLL 注入容易被杀软误报，且需要你信任目标进程。内置名单里的程序
+  （Chromium / Electron / 腾讯系等自绘光标的）默认就会注入；不在名单里的不注入。
+- 名单语义是「**内置 ∪ exes − exes_exclude**」。内置名单在代码里（`config::BUILTIN_INJECT_EXES`），
+  不写进 config.ini —— 原因见 `docs/handoff-2026-12-01.md` 7.2：默认值只补缺失的键，
+  所以写进配置的内置名单对新加的项永远不生效（`QQ.exe` 就这样漏过一次）。
+  去掉某个内置项要写 `exes_exclude`，从 `exes` 里删是没用的；`exes=*` 表示全部注入。
+- 问「这个程序为什么不生效」：`--inject-verdict QQ.exe notepad.exe`，
+  会打印判定与依据（内置 / 自定 / 排除 / 未列入 / 开关关闭）。
 - 通讯协议：宿主发私有消息 `0x8051`（wParam = 序号），DLL 的窗口子类化回调把
-  `{seq, left, top, width, height}` 写进共享内存 `Local\input-tip-ng-caret`；
+  `{seq, left, top, width, height}` 写进共享内存 `Local\input-tip-ng-caret-<pid>`；
   `width = -1` 表示回调跑到了但目标当前没有光标。
+- **x64 与 x86 目标都支持**：exe 里内嵌两份钩子 DLL（`hook64.dll` / `hook32.dll`），
+  按目标位宽释放到数据目录（`input-tip-hook-x64-<哈希>.dll` / `-x86-`）。注入前用
+  `IsWow64Process2` 读目标位宽；某份 DLL 没编出来（比如本机没装 i686 目标）时**直接判死**、
+  记一条 warn（每个进程只记一次），光标退回 UIA / 文本推算 / 鼠标——不会崩、
+  也不会每拍重试一次注定失败的注入。日志里 `k=5` 就是这个原因。
+- 跨位宽的关键不在「多一份 DLL」，而在**远程解析 `LoadLibraryW`**：32 位目标的 kernel32
+  是 SysWOW64 下的另一份二进制，导出偏移和我们的 64 位版本毫无关系，原来那套
+  「本地基址 + 偏移」的算法会跳到一个错误地址。现在两边都走 `remote_export`：
+  读目标自己的 PE 头、按名字查导出表（PE32 / PE32+ 的 DataDirectory 偏移差 16 字节，
+  按 Magic 现算）。宿主不再需要把 DLL 载进自己进程。
+- 自检：`--bitness [pid]` 看位宽；`--export-test [pid]` 解析导出地址（不给 pid 就拿自己当靶子，
+  会同时打印 `GetProcAddress` 的结果供对账）；`--inject-test <pid>` 才是真的注入。
+- 32 位靶子不好找时用 `tools/probe32`：一个只开窗等消息的 32 位小程序，
+  专门用来验证这条链（`cargo build --release --target i686-pc-windows-msvc`）。
 
 ## 跟随模式
 
@@ -103,7 +170,12 @@ exes=chrome.exe,Code.exe
 
 浏览器与 Electron 应用（Chrome、Edge、Typora、VS Code）默认不打开无障碍树，
 UIA 常常只给文本范围不给包围盒；`auto` 在这些程序里会自动退回鼠标跟随，
-不会再把牌子钉在输入框右边或窗口左上角。鼠标跟随复用同一套 90ms ease-out 补间。
+不会再把牌子钉在输入框右边或窗口左上角。鼠标跟随每拍直接摆位（`present::move_to`，走 `SetWindowPos`），不做插值补间 —— 补间与本拍摆位会互相拉扯，看起来是一帧一拽。
+
+落点是「皮肤自己的行为」：文字 / 图片 / 圆点用 `motion::Snap`（立刻到位）；
+机器人用 `motion::Spring`（有惯性）—— 快速甩动时它会落后最多 180px，停下后再过冲
+一点被拉回，看起来是「被甩出去又拽回来」。参数在 `src/skin/robot.rs::motion()`，
+不在通用层里，换皮肤不会牵连别的形态。
 
 ## 设置窗口
 
@@ -123,40 +195,89 @@ UIA 常常只给文本范围不给包围盒；`auto` 在这些程序里会自动
 - 图片模式多出「图片目录」一行：选一个目录，里面按状态名放 `cn.png` / `en.gif` / `caps.png`…
   就会自动用上（也支持直接写 `image.<状态>` 指定单个文件，那个优先）。
 
-## 换成图片 / GIF（皮肤）
+## 形态与皮肤
 
-默认还是文字牌。要用图片或动图，把 `[symbol] skin` 切成 `image`，再给每个状态配资源：
+`[symbol] skin` 决定画成什么，四个值对应四个内置渲染器：
+
+| 值 | 形态 | 尺寸参数 |
+| --- | --- | --- |
+| `text`（默认） | 圆角块 + 文字 | `size`（磅）、`corner` |
+| `dot` | 纯色圆点，只留配色 | `dot_size`（DIP） |
+| `image` | 用户素材（PNG / GIF / ICO / JPG / WEBP） | `image_size`（长边 DIP） |
+| `robot` | 矢量机器人：圆头 + 两只胶囊眼，会转头、眨眼、点头、思考 | `robot_size`（DIP） |
+
+机器人的表情由事件驱动：开始打字点头、停下思考、中英切换眨眼、换应用正眼看、
+光标横移时跟着转头。转头是「假 3D」——眼睛视差 + 头轻微压扁 + 一道跟着移动的高光，
+不做真的三维变换。对照组见 `docs/images/robot-moods.png`。
+
+圆点配合「落在光标正下方」是最不打扰的一套：不挡字、不遮行距，扫一眼就知道现在中还是英。
 
 ```ini
 [symbol]
-skin=image
-image_size=24          ; 图片长边（DIP），等比缩放
-image.CN=C://Users//me//skin//cn.png
-image.EN=C://Users//me//skin//en.gif
+skin=dot
+dot_size=10
+anchor=below        ; right（默认）/ below / above / left
+anchor_gap=4        ; 沿锚点方向与光标的距离（可写 0.5 这样的半像素）
+anchor_shift=0      ; 另一根轴上的微调（设置页里是 0.5 一档）
+anchor_align=center ; below/above 的水平对齐：center / left / right
 ```
 
-- 解码走系统自带的 WIC，**不引第三方依赖**：PNG / JPG / ICO / GIF 都能吃；PNG 的 alpha 保留，
-  圆角与底色由素材自己决定（图片模式不再铺底盘）。
-- GIF 逐帧播放，时长取文件里的 `Delay`，循环；`--preview CN` 可以单独看效果。
-- 改了图片不用重启：热加载会清解码缓存。同一文件（路径 + 修改时间 + 目标尺寸）只解码一次。
-- 某个状态没配图片就自动退回文字牌 —— 只想换一两个状态也行。
-- 自检：`input-tip-ng --face-test <路径>` 打印尺寸、帧数、每帧时长。
+- `anchor=right` 仍用 `offset_x` 决定离光标右缘多远（老配置原样有效，没改行为）。
+- `anchor_align=left` 让图标的左缘贴住插入点（caret 左缘），而不是按「字符格」居中。
+  实测把圆点放在光标下方时，按格居中会偏 5~7px，而且这个偏移随字号变 ——
+  想一劳永逸就选 `left`，再用 `anchor_shift` 做半像素级的微调。
+- 图片素材自带 alpha，不铺底盘、不圆角——形状由素材决定。GIF 按文件里的 `Delay` 逐帧循环。
+- 某个状态没配图片就退回文字牌，只想换一两个状态也行。
 
-内容与呈现是分开的：`face::Face`（文字 / 图片）只产出像素，`symbol` 负责淡入淡出、交叉淡化、
-定位与跟随。以后要接别的素材类型，加一个 `Face` 变体即可，动画那套不用动。
+### 皮肤包（放一个目录就是注册一个皮肤）
 
+数据目录下新建 `skins/<id>/`，里面放一个 `skin.ini`（可选素材），然后把 `<id>` 写进
+`[symbol] skin`。不需要 DLL、不需要改代码。
+
+```
+%LOCALAPPDATA%\input-tip-ng\skins\minimal-dot\
+    skin.ini
+    cn.png  en.gif  …（仅 image 渲染器需要）
+```
+
+```ini
+[skin]
+name = 极简圆点      ; 给人看的名字
+renderer = dot       ; text / dot / image，省略则沿用 [symbol] skin 的解析结果
+
+[symbol]
+dot_size = 12
+bg.CN = 0x22C1A3
+bg.EN = 0x87CEFA
+```
+
+**优先级：用户显式写在 config.ini 里的键 > 皮肤包 > 默认值。** 这样皮肤包能带着自己的观感走，
+你在 config.ini 里改一项又能压过它。判断「显式」靠的是文件里真的出现过这个键，
+不是拿值和默认值比。
+
+- `input-tip-ng --skins` 列出所有皮肤包与当前选择；名字写错时日志里会有一条 warn
+  （不会静默变成别的样子）。
+- 用自定义包时，设置页「内容来源」的三段都不会高亮 —— 那是「当前不是内置形态」的提示；
+  想看具体是哪个包就 `--skins`。
+- 设置页里的尺寸/开关显示的是**生效值**（皮肤包改过的也照实显示），拖一下才会写成你的显式配置。
+- 仓库里的 `tools/baseline/skins/minimal-dot/` 是个可直接抄的例子。
+
+内容与呈现是分开的：`skin`（`chip` / `dot` / `image`）只负责产出「一帧像素」，
+`present` 负责窗口、淡入淡出与贴图，`placement` 负责落点。加一种新形态就是加一个
+`skin::render` 分支——窗口那套不用动。
 ## 出现、收起与切换
 
-- 出现：从 0 淡入 130ms；收起：淡出 110ms。
+- 出现：从 0 淡入 130ms；收起：淡出 110ms。`[symbol] animate=false` 可以整套关掉
+  （直接换内容、直接收起，不做任何过渡）。
 - 状态切换（中↔英等）：新旧两帧**交叉淡化** `[symbol] switch_ms`（默认 90ms）。
   整块牌子的不透明度全程不变，所以不会出现「旧图标先消失、新图标再从零渐显」那种闪一下。
   设成 `0` 就是立即切换，不做任何过渡。
-- 只在**外观真的变了**的时候才重排：状态抖动（Chromium 系程序的转换码会几十毫秒地跳）、
-  或者仅仅光标挪了位置，都只走补间平移，不重播动画。
-- 鼠标跟随有一道**抖动死区** `[symbol] jitter_px`（默认 2 像素）：指针偏离「已认下的目标点」
-  超过它才更新落点。人手慢速移动时有 ±1px、几十赫兹的细微颤动，直接跟会让牌子一直微微颤；
-  加了死区之后实测指针抖 2px、牌子纹丝不动，而真移动仍然是 1~2px 的连续滑行（不会一格一格跳）。
-  设成 `0` 就是完全跟手。
+- 只在**外观真的变了**的时候才重新渲染：状态抖动（Chromium 系程序的转换码会几十毫秒地跳）
+  不重播动画。只是光标/指针挪了位置时走 `present::move_to`：复用已有像素，`SetWindowPos` 挪窗口，
+  不重新排版。位置更新和重画是两条路 —— 只重画不挪位置，牌子就会钉在原地。
+- 鼠标跟随有一道**抖动死区** `[symbol] jitter_px`（默认 2 像素），但它**只在指针静止时生效**：
+  指针一移动就直接跟真实位置。动的时候还留着 2px 死区，落点会「攒够 2px 才跳一次」，
+  慢速拖动看起来是一顿一顿的抖动。设成 `0` 则静止时也完全跟手。
 - 配置改了不用重启：常驻进程每 400ms 看一次 `config.ini` 的修改时间，改了就地热加载
   （主题、文字、规则、轮询间隔都换）。设置窗口里拖滑块能立刻在屏幕上看到效果。
 
@@ -166,7 +287,7 @@ image.EN=C://Users//me//skin//en.gif
 
 | 环节 | 之前 | 现在 |
 | --- | --- | --- |
-| 每拍开销 | 每拍都要问 UIA/IA2 找光标，实测平均 ~11ms（Chromium 上单次能到 30ms） | 指针在动时跳过跨进程探测、复用上次结果；`ime` 探测加 50ms 短缓存 → ~0.2ms |
+| 每拍开销 | 每拍都要问 UIA/IA2 找光标，实测平均 ~11ms（Chromium 上单次能到 30ms） | 指针在动时跳过跨进程探测、复用上次结果；IME 状态也直接沿用缓存（换前台窗口才重探）→ ~0.2ms |
 | 节拍来源 | `SetTimer` + `WM_TIMER`，被系统 tick 卡在 15.6ms（约 64Hz） | 消息循环用 `MsgWaitForMultipleObjectsEx` 的超时当节拍器，动画期间 `timeBeginPeriod(1)` |
 | 每帧贴图 | 每次建 DIB + 逐像素乘 alpha + `UpdateLayeredWindow` | 只是挪位置时改走 `SetWindowPos`，DWM 直接搬已有表面 |
 
@@ -233,10 +354,23 @@ UI 线程 3 秒没有推进，疑似卡死（托盘无响应 / 牌子不跟随�
 ```
 src/
   main.rs        入口与命令行分发
-  app.rs         常驻进程外壳（单实例 + 隐藏窗口 + 消息循环）
+  app.rs         常驻外壳：单实例、消息循环、每拍编排（只决定「显示什么」，不决定「怎么画」）
+  paint.rs       绘制表面：D2D/DWrite 工厂与按尺寸复用的离屏画布
+  skin/          皮肤：把内容变成一帧像素
+    chip.rs        纯色圆角块 + 文字
+    dot.rs         纯色圆点（圆角拉满）
+    image.rs       用户图片 / GIF（WIC 解码）
+  present/       呈现：置顶分层窗口、淡入淡出、交叉淡化、贴图
+  placement.rs   落点：光标相对位置、鼠标与抖动死区、90ms 补间
+  signal.rs      信号与槽：状态/光标广播给订阅者（托盘提示、诊断日志）
   autostart.rs   开机自启：计划任务 COM / Run 键 / 自检自愈
+  baseline.rs    像素基线：渲染快照与逐字节比对
   config.rs      INI 配置读写
   log.rs         数据目录与日志
+tools/
+  baseline/      像素基线的固定配置、皮肤包示例与 golden 快照
+  probe32/       32 位注入探针（只开窗等消息，验证跨位宽注入用）
+  build.ps1      标准构建与部署
 docs/
   constraints.md       硬约束（改代码前必读）
   config-migration.md  旧版 config.ini 到新配置的映射

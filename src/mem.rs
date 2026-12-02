@@ -310,7 +310,7 @@ pub fn report() -> String {
         }
         seen.push(path.clone());
         // 边长按默认值 24：这里只关心「一帧占多少内存」，尺寸差异影响可以忽略
-        if let Some(r) = crate::face::raster(&path, 24) {
+        if let Some(r) = crate::skin::image::raster(&path, 24) {
             keep.push(Box::new(r));
         }
     }

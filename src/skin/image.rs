@@ -1,12 +1,10 @@
-//! 提示牌的内容来源：文字或图片（含 GIF 逐帧）。
-//!
-//! 这里只干一件事：把「某个状态要显示什么」变成预乘 alpha 的 BGRA 像素。
-//! 淡入淡出、交叉淡化、贴图定位、跟随动画全部留在 symbol.rs —— 所以以后再加
-//! 视频帧、Emoji 贴图之类的内容来源，只要往 [`Raster`] 里塞像素就行。
+//! 图片 / GIF 皮肤：用户自己给的素材，形状与透明由素材决定。
 //!
 //! 解码走系统自带的 WIC（Windows Imaging Component），不引第三方依赖、可离线构建；
-//! 支持 PNG / JPG / ICO / GIF 等 WIC 认识的格式。GIF 按 /grctlext/Delay 取每帧时长，
-//! 逐帧播放由 symbol 的 tick 驱动。
+//! PNG / JPG / ICO / GIF 等 WIC 认识的格式都能读。GIF 按 /grctlext/Delay 取每帧时长，
+//! 逐帧播放由 present 的节拍驱动。
+//!
+//! 不做圆角、不铺底色 —— 素材自带 alpha，再套一层就是把用户的图改坏了。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,6 +21,8 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{HSTRING, Interface};
+
+use crate::skin::{Play, Rendered, Style};
 
 /// 一帧 GIF 缺省时长（毫秒）：元数据取不到时的兜底
 const DEFAULT_FRAME_MS: u32 = 100;
@@ -41,13 +41,6 @@ impl Raster {
     pub fn animated(&self) -> bool {
         self.frames.len() > 1
     }
-}
-
-/// 「内容」：这一刻要画什么。
-#[derive(Clone, Copy)]
-pub enum Face<'a> {
-    Text { text: &'a str, bg: u32 },
-    Image { path: &'a str },
 }
 
 thread_local! {
@@ -122,6 +115,17 @@ pub fn frame_at(raster: &Raster, started: Instant) -> usize {
     raster.frames.len() - 1
 }
 
+/// 图片皮肤的一帧：解码（带缓存）→ 取首帧 → 把播放进度交回给 present。
+pub fn render(path: &str, style: &Style, dpi: u32) -> Option<Rendered> {
+    let scale = dpi as f32 / 96.0;
+    let side_px = (style.image_size * scale).round().clamp(8.0, 512.0) as i32;
+    let raster = raster(path, side_px)?;
+    let pixels = raster.frames.first()?.clone();
+    let (width, height) = (raster.width, raster.height);
+    let play = if raster.animated() { Some(Play::new(raster)) } else { None };
+    Some(Rendered { pixels, width, height, play })
+}
+
 fn decode(path: &Path, side_px: i32) -> Option<Raster> {
     ensure_com();
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -146,7 +150,7 @@ fn decode(path: &Path, side_px: i32) -> Option<Raster> {
                 continue;
             }
 
-            // 统一转成预乘 alpha 的 32 位 BGRA（与 symbol 的 Direct2D 目标格式一致）
+            // 统一转成预乘 alpha 的 32 位 BGRA（与画布的目标格式一致）
             let converter = factory.CreateFormatConverter().ok()?;
             converter
                 .Initialize(
@@ -179,7 +183,7 @@ fn decode(path: &Path, side_px: i32) -> Option<Raster> {
         }
 
         if decoded.is_empty() {
-            crate::log::error("face", &format!("图片解码失败（没有可用帧）: {}", path.display()));
+            crate::log::error("skin", &format!("图片解码失败（没有可用帧）: {}", path.display()));
             return None;
         }
 

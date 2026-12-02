@@ -1,10 +1,19 @@
-//! 两件事：把图标资源编译进 exe；把钩子 DLL 编译好并复制到 OUT_DIR，供 `include_bytes!` 内嵌。
+//! 两件事：把图标资源编译进 exe；把钩子 DLL 编好并复制到 OUT_DIR，供 `include_bytes!` 内嵌。
+//!
+//! 钩子要编**两份**：x64 与 x86。注入的 DLL 必须与目标进程同架构，
+//! 32 位程序（QQ、旧版微信、部分国产软件）只吃 i686 的那一份。
 //!
 //! rc.exe 随 Windows SDK 安装（不是 MSVC 目录），按版本号从新到旧找 x64 版；
 //! 找不到就跳过，构建仍然通过。
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// 需要编的钩子变体：(目标三元组, 复制到 OUT_DIR 的名字)
+const HOOK_TARGETS: &[(&str, &str)] = &[
+    ("x86_64-pc-windows-msvc", "hook64.dll"),
+    ("i686-pc-windows-msvc", "hook32.dll"),
+];
 
 fn find_rc() -> Option<PathBuf> {
     let kits = Path::new(r"C:\\Program Files (x86)\\Windows Kits\\10\\bin");
@@ -44,44 +53,60 @@ fn find_rc() -> Option<PathBuf> {
     None
 }
 
-/// 构建钩子 DLL 并复制到 OUT_DIR。
+/// 编译一个目标架构的钩子 DLL 并复制到 OUT_DIR。
 ///
-/// 用独立的 target 目录（target/hookbuild）：外层 cargo 正持有 target/ 的锁，
-/// 在同一个目录里再跑一次 cargo 会死等锁。
-/// 编译失败时沿用它上一次的产物，只发警告 —— 不能因为钩子构建挂了就让整个 exe 编不出来。
-fn build_hook(out_dir: &Path) {
+/// 每个架构用自己独立的 target 目录，放在仓库 `target/hookbuild/<triple>`：
+/// 外层 cargo 正持有 `target/` 的锁，在同一个目录里再跑一次 cargo 会死等锁；
+/// 两者分目录就不会抢锁，产物也互相覆盖不到。
+///
+/// 以前放在 %TEMP% 下，后来在部分工具会话里子构建连目录都建不出来
+/// （`failed to create directory ...: 拒绝访问`，外层却是 Medium 且能写 %TEMP%），
+/// 结果静默把空 DLL 嵌进 exe —— 注入全废。放进 target/ 后与主构建同一棵树，
+/// 权限问题一起消失。
+///
+/// 失败时只发警告 —— 不能因为「32 位目标没装」就让整个 exe 编不出来；
+/// 但如果这一架构以前编成功过，就沿用那份 DLL，再显式警告它可能过期。
+fn build_hook(out_dir: &Path, triple: &str, name: &str) -> bool {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    // 钩子用自己独立的构建目录（.hookbuild），并且用 --target-dir 参数显式传：
-    // 只靠 CARGO_TARGET_DIR 环境变量在某些情况下会被外层构建覆盖或忽略，
-    // 之前就出过「外层编过了、内层悄悄失败、exe 里嵌了个 0 字节 DLL」的事故。
-    let target_dir = root.join(".hookbuild");
+    let target_dir = root.join("target").join("hookbuild").join(triple);
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     // 链接器的临时文件走 TMP/TEMP：外层构建的 TEMP 可能指向沙箱或受限目录，
     // 子构建会死在 LNK1104（打不开 lnk{GUID}.tmp）上，所以给它一个自己的临时目录
-    let tmp = root.join(".hookbuild").join("tmp");
-    let _ = std::fs::create_dir_all(&tmp);
+    let tmp = target_dir.join("tmp");
+    if let Err(e) = std::fs::create_dir_all(&tmp) {
+        println!("cargo:warning={triple} 的钩子构建目录建不出来（{}）: {e}", tmp.display());
+    }
     let output = Command::new(&cargo)
         .current_dir(&root)
         .env_remove("CARGO_TARGET_DIR")
         .env("TMP", &tmp)
         .env("TEMP", &tmp)
-        .args(["build", "-p", "input-tip-hook", "--release", "--quiet", "--target-dir"])
+        .args(["build", "-p", "input-tip-hook", "--release", "--quiet", "--target"])
+        .arg(triple)
+        .arg("--target-dir")
         .arg(&target_dir)
         .output();
-    let dll = target_dir.join("release").join("input_tip_hook.dll");
-    let dst = out_dir.join("hook.dll");
-    let ok = match &output {
-        Ok(o) if o.status.success() && dll.exists() => true,
+    let dll = target_dir.join(triple).join("release").join("input_tip_hook.dll");
+    let dst = out_dir.join(name);
+    let built = match &output {
+        Ok(o) if o.status.success() && dll.exists() => std::fs::copy(&dll, &dst).is_ok(),
         _ => false,
     };
-    if ok {
-        if let Err(e) = std::fs::copy(&dll, &dst) {
-            println!("cargo:warning=复制钩子 DLL 失败: {e}");
-            if !dst.exists() {
-                let _ = std::fs::write(&dst, b"");
-            }
+    // 这次没编成功，但上一份 DLL 还在：沿用它，别把空文件嵌进 exe（那等于注入全废，
+    // 而且从外面看不出来）。警告里点明「可能是旧的」，让人知道该查构建。
+    let ok = if !built && dll.exists() {
+        let copied = std::fs::copy(&dll, &dst).is_ok();
+        if copied {
+            println!(
+                "cargo:warning={triple} 的钩子这次没编成功，沿用 {} 里的旧 DLL（可能过期）",
+                dll.display()
+            );
         }
+        copied
     } else {
+        built
+    };
+    if !ok {
         // 把子构建的 stderr 尾巴带进告警：否则只能对着「构建失败」猜原因
         let why = match &output {
             Ok(o) => String::from_utf8_lossy(&o.stderr)
@@ -92,11 +117,12 @@ fn build_hook(out_dir: &Path) {
                 .join(" | "),
             Err(e) => e.to_string(),
         };
-        println!("cargo:warning=钩子 DLL 构建失败（exe 里会嵌空 DLL，注入不可用）: {why}");
+        println!("cargo:warning={triple} 的钩子构建失败（该架构的注入不可用）: {why}");
         if !dst.exists() {
             let _ = std::fs::write(&dst, b"");
         }
     }
+    ok
 }
 
 fn main() {
@@ -105,7 +131,9 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.ico");
     let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|_| ".".into());
-    build_hook(Path::new(&out_dir));
+    for (triple, name) in HOOK_TARGETS {
+        build_hook(Path::new(&out_dir), triple, name);
+    }
     let Some(rc) = find_rc() else {
         println!("cargo:warning=未找到 rc.exe，跳过 exe 图标资源");
         return;

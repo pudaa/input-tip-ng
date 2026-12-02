@@ -1,0 +1,133 @@
+//! 落点推进：把「理想落点」变成「这一拍该摆在哪」。
+//!
+//! 这是与皮肤无关的通用能力，也是最容易做错的一层：
+//! - Snap：立刻到位。文字牌、圆点、图片都用它 —— 它们没有「身体」，谈不上惯性；
+//! - Spring：有质量与阻尼。机器人用它，快速甩动时会落后（被甩出去），
+//!   停下来后又会过冲一点再被拉回原位。
+//!
+//! 具体用哪个由上层决定（app 按当前皮肤选），这一层不认识 robot，也不碰窗口。
+//! 这样「移动手感」是皮肤行为的一部分，换皮肤不会牵连到别的形态。
+
+/// 落点推进器
+///
+/// 要求 Send：运行时状态整体放在 static Mutex 里。实现都是纯数据，天然满足。
+pub trait Motion: Send {
+    /// 推进一步。target 是理想落点，dt 是距上一拍的秒数。
+    /// 返回值是这一拍窗口该在的位置（整数屏幕坐标）。
+    fn step(&mut self, target: (i32, i32), dt: f32) -> (i32, i32);
+
+    /// 直接摆到某个位置并把速度清零：首次上屏、换皮肤、换目标时用。
+    fn reset(&mut self, at: (i32, i32));
+
+    /// 当前速度（像素/秒）。上层用它决定节拍，以及「快速运动时先不重画脸」。
+    fn speed(&self) -> f32;
+}
+
+/// 立刻到位（没有惯性）
+pub struct Snap {
+    pos: Option<(i32, i32)>,
+}
+
+impl Snap {
+    pub fn new() -> Snap {
+        Snap { pos: None }
+    }
+}
+
+impl Default for Snap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Motion for Snap {
+    fn step(&mut self, target: (i32, i32), _dt: f32) -> (i32, i32) {
+        self.pos = Some(target);
+        target
+    }
+
+    fn reset(&mut self, at: (i32, i32)) {
+        self.pos = Some(at);
+    }
+
+    fn speed(&self) -> f32 {
+        0.0
+    }
+}
+
+/// 弹簧跟随
+///
+/// 模型：a = ω²·(target − pos) − 2ζω·v，半隐式欧拉积分，按 4ms 子步走。
+/// - omega：自然频率（rad/s），越大越跟手；
+/// - zeta：阻尼比，< 1 会过冲（停下时「被拉回」的那一下就是它）；
+/// - max_lag：最大落后距离（像素），甩太远会限幅，避免看起来像「丢了」。
+pub struct Spring {
+    pos: (f32, f32),
+    vel: (f32, f32),
+    omega: f32,
+    zeta: f32,
+    max_lag: f32,
+    speed: f32,
+    primed: bool,
+}
+
+impl Spring {
+    pub fn new(omega: f32, zeta: f32, max_lag: f32) -> Spring {
+        Spring {
+            pos: (0.0, 0.0),
+            vel: (0.0, 0.0),
+            omega,
+            zeta,
+            max_lag: max_lag.max(1.0),
+            speed: 0.0,
+            primed: false,
+        }
+    }
+}
+
+impl Motion for Spring {
+    fn step(&mut self, target: (i32, i32), dt: f32) -> (i32, i32) {
+        let (tx, ty) = (target.0 as f32, target.1 as f32);
+        if !self.primed {
+            self.reset(target);
+        }
+        // 落后距离限幅：超出就把它拉回边界上，速度不动 —— 还是「被拴着」的感觉
+        let (mut dx, mut dy) = (tx - self.pos.0, ty - self.pos.1);
+        let lag = (dx * dx + dy * dy).sqrt();
+        if lag > self.max_lag {
+            let k = self.max_lag / lag;
+            dx *= k;
+            dy *= k;
+            self.pos = (tx - dx, ty - dy);
+        }
+
+        // 帧间隔是会抖的（6—20ms），用固定子步积分，弹簧才不会在长间隔里炸掉
+        let mut left = dt.clamp(0.001, 0.05);
+        let k = self.omega * self.omega;
+        let c = 2.0 * self.zeta * self.omega;
+        while left > 0.0 {
+            let h = left.min(0.004);
+            let (dx, dy) = (tx - self.pos.0, ty - self.pos.1);
+            let ax = k * dx - c * self.vel.0;
+            let ay = k * dy - c * self.vel.1;
+            self.vel.0 += ax * h;
+            self.vel.1 += ay * h;
+            self.pos.0 += self.vel.0 * h;
+            self.pos.1 += self.vel.1 * h;
+            left -= h;
+        }
+        self.speed = (self.vel.0 * self.vel.0 + self.vel.1 * self.vel.1).sqrt();
+        (self.pos.0.round() as i32, self.pos.1.round() as i32)
+    }
+
+    fn reset(&mut self, at: (i32, i32)) {
+        self.pos = (at.0 as f32, at.1 as f32);
+        self.vel = (0.0, 0.0);
+        self.speed = 0.0;
+        self.primed = true;
+    }
+
+    fn speed(&self) -> f32 {
+        self.speed
+    }
+}

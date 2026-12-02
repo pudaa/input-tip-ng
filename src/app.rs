@@ -1,7 +1,9 @@
-//! 常驻进程：单实例 + 隐藏窗口 + 轮询循环 + 光标旁文字牌。
+//! 常驻进程：单实例 + 隐藏窗口 + 轮询循环 + 编排。
 //!
-//! 每一拍做四件事：取前台窗口 -> 白名单判断 -> 探测状态与 caret -> 决定显示/隐藏。
-//! 全部在同一线程完成（一个 Mutex 保护运行时状态），不跨线程共享窗口句柄。
+//! 每一拍：取前台窗口 → 白名单判断 → 采样状态与 caret → 广播信号 → 决定显示/隐藏。
+//! 它只做「决定」，不做「怎么画」：画什么在 `skin`，贴到哪在 `present`，摆在何处
+//! 在 `placement`，谁还要知道这些事在 `signal`。全部在同一线程完成（一个 Mutex
+//! 保护运行时状态），不跨线程共享窗口句柄。
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -22,9 +24,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppConfig, FollowMode, Look, SymbolTheme};
-use crate::face::Face;
+use crate::skin::Face;
 use crate::state::InputState;
-use crate::{caret, ime, log, process, symbol, tray};
+use crate::{caret, ime, log, placement, present, process, signal, skin, tray};
 
 /// 动画节拍的默认值（毫秒），可由 `[app] anim_interval_ms` 覆盖。
 /// WM_TIMER 被系统 tick 卡在 15.6ms（约 64Hz），所以节拍改用
@@ -74,8 +76,6 @@ struct Runtime {
     /// 上一次的前台窗口与进程名缓存：进程名只在窗口切换时查一次（每拍都 OpenProcess 太浪费）
     last_fg: isize,
     last_proc: String,
-    /// 托盘提示里显示的状态名，避免每拍都 Shell_NotifyIcon
-    last_tip_state: &'static str,
     last_state: Option<InputState>,
     last_caret: Option<RECT>,
     /// 最近一次「真光标」的位置与时间：TSF/UIA 偶尔漏一拍时沿用它，
@@ -86,15 +86,20 @@ struct Runtime {
     idle_limit_ms: u32,
     /// 上一次「输入中但取不到 caret」的诊断时间（限流用）
     last_miss: Option<Instant>,
+    /// 现在算不算「在输入」：空闲超时或换应用时归零，用于只报一次的 TypingStart/Stop
+    typing: bool,
+    /// 最近一次「看到输入证据」的时刻（光标在文本里挪了 / 状态换了）。
+    /// 不用系统空闲时间：`GetLastInputInfo` 在用户长时间没碰键鼠时就是个大数，
+    /// 程序一开窗口会立刻「开始输入 → 停止输入」两连发（实测 33ms 内两条）。
+    last_evidence: Option<Instant>,
     /// 状态防抖：候选状态与首次出现时间
     pending_state: Option<(InputState, Instant)>,
-    /// 诊断日志限流
-    log_at: Option<Instant>,
     /// 内存日志限流（每 10 秒一行，长期观察有没有缓慢增长）
     mem_at: Option<Instant>,
     /// 上一次光标位置变化的时间（用于判断 UIA 是否给了停滞的坐标）
     last_move: Option<Instant>,
-    /// 位置补间：起止点与开始时间
+    /// 位置补间：起止点与开始时间（已停用，保留字段是为了少改结构；
+    /// 真要恢复请先让 show() 别自己摆位，否则又会回到「拽一下再跟上」）
     tween: Option<(i32, i32, i32, i32, Instant)>,
     /// 鼠标模式「已经认下的目标点」：指针在它附近抖动时不更新，避免牌子跟着颤
     anchor: Option<(i32, i32)>,
@@ -113,6 +118,16 @@ struct Runtime {
     ime_cache: Option<(Instant, InputState)>,
     /// 已经画到屏幕上的内容：一样就不重排，避免状态抖动引起闪烁
     last_drawn: Option<Look>,
+    /// 「文字牌显示于」诊断日志的限流时间：跟手时每 6ms 一条会把日志写爆
+    show_log_at: Option<Instant>,
+    /// 落点推进器：文字牌/圆点是 Snap，机器人是 Spring（见 `motion` 模块）
+    motion: Box<dyn crate::motion::Motion>,
+    /// 当前推进器是不是弹簧（换皮肤时重建）
+    motion_is_spring: bool,
+    /// 上一拍推进的时间：弹簧要真实 dt，不能假设固定 6ms
+    motion_at: Instant,
+    /// 上一帧「姿势」重画的时间：限制脸的重画频率，把节拍留给位置
+    pose_at: Option<Instant>,
     /// 上一次读到的配置内容：内容变了才热加载（比 mtime 稳，不会被「往同一个文件里
     /// 写同样内容」这种自激操作带进死循环）
     cfg_text: Option<String>,
@@ -180,15 +195,6 @@ fn spawn_watchdog() {
 }
 
 
-const ALL_STATES: [InputState; 6] = [
-    InputState::Cn,
-    InputState::En,
-    InputState::Caps,
-    InputState::Us,
-    InputState::Jp,
-    InputState::Kr,
-];
-
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -204,7 +210,7 @@ fn same_rect(a: &RECT, b: &RECT) -> bool {
 /// 请求淡出：动画结束后由 symbol 内部真正隐藏
 fn hide(rt: &mut Runtime) {
     if rt.last_show.is_some() {
-        let _ = symbol::begin_hide(hwnd_of(rt));
+        let _ = present::begin_hide(hwnd_of(rt));
     }
     rt.last_show = None;
 }
@@ -217,6 +223,21 @@ fn hide_reason(rt: &mut Runtime, why: &str) {
     hide(rt);
 }
 
+/// 皮肤名写错时不会报错，只会静默退回文字牌 —— 这里说一句，免得对着屏幕猜
+fn warn_missing_skin(cfg: &AppConfig, theme: &SymbolTheme) {
+    let name = theme.skin.trim();
+    let builtin = matches!(name.to_ascii_lowercase().as_str(), "" | "text" | "dot" | "image");
+    if !builtin && cfg.skin_pack().is_none() {
+        log::warn(
+            "config",
+            &format!(
+                "皮肤包「{name}」找不到（{}），已退回文字牌；用 --skins 看有哪些",
+                crate::config::skins_root().display()
+            ),
+        );
+    }
+}
+
 fn config_text() -> Option<String> {
     std::fs::read_to_string(crate::log::root_dir().join("config.ini")).ok()
 }
@@ -226,10 +247,12 @@ fn config_text() -> Option<String> {
 fn reload_config(rt: &mut Runtime) {
     let cfg = AppConfig::load_quiet();
     rt.theme = cfg.symbol_theme();
-    symbol::set_switch_ms(rt.theme.switch_ms);
-    rt.styles = ALL_STATES.iter().map(|s| (*s, cfg.symbol_look(*s))).collect();
+    warn_missing_skin(&cfg, &rt.theme);
+    present::set_switch_ms(rt.theme.switch_ms);
+    present::set_animate(rt.theme.animate);
+    rt.styles = crate::state::ALL.iter().map(|s| (*s, cfg.symbol_look(*s))).collect();
     // 图片可能被换掉了：清掉解码缓存
-    crate::face::clear_cache();
+    crate::skin::image::clear_cache();
     rt.hide_rules = cfg.rules_hide();
     rt.show_rules = cfg.rules_show();
     rt.idle_limit_ms = cfg.idle_limit_ms();
@@ -245,8 +268,40 @@ fn reload_config(rt: &mut Runtime) {
     log::info("config", "检测到配置变化，已热加载");
 }
 
+thread_local! {
+    /// 最近一个统计窗口内 tick() 的耗时（毫秒）：总、次数、最大。
+    /// 常驻工具最怕「某一拍卡住」，但只在用户感觉出来之后才被发现；这里先量出来。
+    static TICK_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
+    /// 挪窗口（SetWindowPos）的耗时
+    static MOVE_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
+    /// 重新渲染 + UpdateLayeredWindow 的耗时
+    static PAINT_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
+}
+
+fn add_cost(slot: &'static std::thread::LocalKey<std::cell::Cell<(f32, u32, f32)>>, ms: f32) {
+    slot.with(|c| {
+        let (sum, n, max) = c.get();
+        c.set((sum + ms, n + 1, max.max(ms)));
+    });
+}
+
+/// 前一拍耗时统计，并清空窗口
+fn take_tick_cost() -> (f32, u32, f32) {
+    TICK_COST.with(|c| c.replace((0.0, 0, 0.0)))
+}
+
 /// 一拍：判断该不该显示、显示什么
 fn tick() {
+    let t0 = Instant::now();
+    tick_inner();
+    let ms = t0.elapsed().as_secs_f32() * 1000.0;
+    TICK_COST.with(|c| {
+        let (sum, n, max) = c.get();
+        c.set((sum + ms, n + 1, max.max(ms)));
+    });
+}
+
+fn tick_inner() {
     HEARTBEAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // 用 try_lock 而不是 lock：tick 里会调 Shell_NotifyIcon / UIA 这类跨进程接口，它们会泵消息，
     // 泵进来的消息万一也想拿这把锁，lock() 就是同一线程二次加锁 —— 整个程序永久卡死。
@@ -262,7 +317,7 @@ fn tick() {
     let Some(rt) = guard.as_mut() else { return };
 
     // 先推进淡入淡出；没有动画时几乎零开销
-    let _ = symbol::tick_animation(hwnd_of(rt));
+    let _ = present::tick_animation(hwnd_of(rt));
 
     // 配置热加载：设置窗口一改就生效（调间距/字号不用重启常驻进程）
     if rt.cfg_check.map(|t| t.elapsed().as_millis() >= 400).unwrap_or(true) {
@@ -275,16 +330,8 @@ fn tick() {
     }
 
     // 位置补间：90ms ease-out，做出「跟手」的动效而不是瞬移
-    if let Some((fx, fy, tx, ty, start)) = rt.tween {
-        let t = (start.elapsed().as_millis() as f32 / 90.0).clamp(0.0, 1.0);
-        let e = 1.0 - (1.0 - t).powi(3);
-        let x = fx + ((tx - fx) as f32 * e) as i32;
-        let y = fy + ((ty - fy) as f32 * e) as i32;
-        let _ = symbol::move_to(hwnd_of(rt), x, y);
-        if t >= 1.0 {
-            rt.tween = None;
-        }
-    }
+    // 位置补间已经去掉（见下面 show() 之后的说明）：它和「show 直接摆位」打架，
+    // 每拍把窗口拽回插值点一次，屏幕上就是闪。
 
     // 牌子不在屏幕上时不留旧目标点：下次出现要按指针实际位置重新落点，不受死区影响
     if rt.last_show.is_none() {
@@ -294,15 +341,32 @@ fn tick() {
     // 动画（补间 / 淡入淡出 / 交叉淡化）期间用高刷节拍，停下回到配置的轮询间隔。
     // 用冷却窗口而不是「这一拍有没有动画」：拖动时 tween 常有空拍，来回切换反而更卡。
     let now_tick = Instant::now();
-    if rt.tween.is_some() || symbol::animating() {
+    if rt.tween.is_some() || present::animating() {
         rt.fast_until = Some(now_tick + std::time::Duration::from_millis(ANIM_COOLDOWN_MS));
+    }
+
+    // 「停止输入」是事件，和「要不要把牌子收起来」是两件事。下面那条收起分支在
+    // hide_delay_ms < 0（永不收起）时不走，可用户确实停下来了 —— 把 TypingStop 挂
+    // 在收起逻辑上，等于对「永不收起」的配置永远不报这个事件（老大就是这套配置）。
+    // 计时用「我们自己看到的证据」，不看系统空闲：后者在用户长时间没键鼠时是个大数，
+    // 会导致刚出现就报停止。
+    let stopped = rt
+        .last_evidence
+        .map(|t| Instant::now().duration_since(t).as_millis() as u32 > rt.idle_limit_ms)
+        .unwrap_or(false);
+    if rt.typing && stopped {
+        rt.typing = false;
+        signal::publish(&signal::Signal::Event(signal::Event::TypingStop {
+            exe: &rt.last_proc,
+        }));
     }
 
     // 用户静止超过 idle_limit_ms 就收起提示：点开窗口不该冒出来。
     // 但「永不停留时间」（hide_delay_ms < 0）时这条必须让路 —— 否则设了永不，
     // 牌子还是会在停止输入几秒后消失，等于白设。
+    let idle_now = idle_ms();
     let never_hide = rt.theme.hide_delay_ms < 0;
-    if !never_hide && idle_ms() > rt.idle_limit_ms {
+    if !never_hide && idle_now > rt.idle_limit_ms {
         hide_reason(rt, "空闲超时");
         rt.last_state = None;
         rt.last_caret = None;
@@ -326,11 +390,28 @@ fn tick() {
         return;
     }
 
+    let mut switched = false;
     if rt.last_fg != fg.0 as isize {
+        let prev_proc = rt.last_proc.clone();
         rt.last_fg = fg.0 as isize;
         rt.last_proc = process::name(fg).unwrap_or_default();
         // 换了前台窗口，上一个窗口的 caret 结论不再适用
         rt.probe_cache = None;
+        // 同理，上一拍的坐标也不能再沿用：留着会让牌子先跳到旧窗口的光标处，
+        // 再挪回新窗口（1000ms 的 hold 窗口足够装下这次跳变）
+        rt.last_real = None;
+        switched = true;
+        // 换了应用就是新一轮：不清掉的话，切到新程序后第一次打字不会再报 TypingStart
+        // （原因码不单独发事件，消费方看 ProcChanged 就知道上下文换了）
+        rt.typing = false;
+        // 事件在这里发而不是等到画图那一段：切到没有光标的程序（桌面、任务栏）时
+        // 后面会直接 return，事件就丢了 —— 而「换了应用」本身就是机器人该知道的事
+        if !prev_proc.is_empty() && prev_proc != rt.last_proc {
+            signal::publish(&signal::Signal::Event(signal::Event::ProcChanged {
+                from: &prev_proc,
+                to: &rt.last_proc,
+            }));
+        }
     }
     let proc_name = rt.last_proc.clone();
     // 黑名单优先；没有黑名单时看旧的白名单；两者都空 = 全部显示
@@ -368,6 +449,11 @@ fn tick() {
     }
     let pointer_active =
         rt.pointer_active_until.map(|t| now_probe < t).unwrap_or(false);
+    // 指针在动就把节拍顶到高速：只等「发现移动之后再提速」的话，第一拍还是按 20ms 睡，
+    // 拖动时每一步都要多等一拍才跟上（实测中位 28ms）。这里提前提速，跟手才够。
+    if pointer_active {
+        rt.fast_until = Some(now_probe + std::time::Duration::from_millis(150));
+    }
 
     // 指针在动的时候不去问 UIA/IA2 —— 那是一条跨进程链，实测一次 10~30ms（GTI 取不到时
     // 还要再走 UIA、MSAA、anchor），正好把跟随动画卡住。而「指针移动」本身不会改变文本光标，
@@ -392,7 +478,10 @@ fn tick() {
     // 比不跟还难受。
     let (mut real_caret, mut real_source) = (real_caret, real_source);
     let mut held = false;
-    if real_caret.is_none() {
+    // 指针正在动的时候不沿用旧位置：那会让牌子在鼠标移动期间钉在 1 秒前的坐标上，
+    // 等指针停下才「啪」地跳到鼠标（12-02 反馈的「停住 1 秒再跟上」）。
+    // 沿用只对「指针没动静、光标偶尔漏一拍」有意义。
+    if real_caret.is_none() && !pointer_active {
         if let Some((r, at)) = rt.last_real {
             if now_probe.duration_since(at).as_millis() < LAST_REAL_HOLD_MS {
                 real_caret = Some(r);
@@ -405,6 +494,16 @@ fn tick() {
         if !held {
             rt.last_real = Some((r, now_probe));
         }
+    }
+
+    // 刚切过来的那一拍，注入/DLL 里的 last_good 也还用不上（距离上一次成功多半已经
+    // 超过它的窗口），于是三条路全空。这时**不要退回鼠标**：牌子会在鼠标处闪一下再跳到
+    // 光标，比晚 20ms 出现难受得多。这一拍什么都不做，下一拍照常走。
+    // （实测 12-01 22:38:28 那条 src=mouse，就是 explorer → QQ 的第一拍：
+    //   TSF 报 st=3 无焦点 context，last_good 已过期 15 秒。）
+    // 只管 Auto：caret 模式本来就不跟鼠标，照旧立刻收起。
+    if switched && real_caret.is_none() && follow == FollowMode::Auto {
+        return;
     }
 
     let use_mouse = match follow {
@@ -440,10 +539,14 @@ fn tick() {
         c
     };
 
-    // 指针在动时，输入法状态不会因为移动而变化：50ms 内复用上次结果，
-    // 免得每 6ms 就 SendMessageTimeout 一次（Chromium 上单次能到 3ms）
+    // 指针在动时，输入法状态不会因为移动而变化（能改变它的只有键盘、焦点和切换窗口）。
+    // 以前这里只复用 50ms，等于每 50ms 就 SendMessageTimeout 一次：Chromium 的
+    // IME 窗口忙的时候单次能到几十甚至上百毫秒，正好把 6ms 的跟随节拍卡成
+    // 「动一下、停一下」—— 慢速拖动时最明显。
+    // 现在指针活动期间直接沿用缓存，换前台窗口（switched）时才重新探测；
+    // 指针停下 150ms 后恢复每拍探测，状态不会一直旧下去。
     let state = match rt.ime_cache {
-        Some((at, cached)) if pointer_active && at.elapsed().as_millis() < 50 => cached,
+        Some((_, cached)) if pointer_active && !switched => cached,
         _ => {
             let fresh = ime::detect(fg);
             rt.ime_cache = Some((Instant::now(), fresh));
@@ -456,33 +559,21 @@ fn tick() {
     // 内存：常驻进程每 10 秒记一行，用来判断「57MB 是基线还是慢慢涨」
     if rt.mem_at.map(|t| now.duration_since(t).as_secs() >= 10).unwrap_or(true) {
         rt.mem_at = Some(now);
-        log::write("perf", "info", &crate::mem::brief(true));
-    }
-    if rt.log_at.map(|t| now.duration_since(t).as_millis() >= 300).unwrap_or(true) {
-        rt.log_at = Some(now);
+        let (sum, n, max) = take_tick_cost();
+        let avg = if n > 0 { sum / n as f32 } else { 0.0 };
+        let fmt2 = |c: (f32, u32, f32)| {
+            if c.1 > 0 { format!("{:.2}/{:.2}ms×{}", c.0 / c.1 as f32, c.2, c.1) } else { "-".into() }
+        };
+        let mv = MOVE_COST.with(|c| c.replace((0.0, 0, 0.0)));
+        let pt = PAINT_COST.with(|c| c.replace((0.0, 0, 0.0)));
         log::write(
-            "caret",
-            "debug",
+            "perf",
+            "info",
             &format!(
-                "state={} caret=({},{}) {}x{} src={} proc={proc_name} us={} st={} rt={} k={}",
-                state.key(),
-                caret_rect.left,
-                caret_rect.top,
-                caret_rect.right - caret_rect.left,
-                caret_rect.bottom - caret_rect.top,
-                if use_mouse {
-                    "mouse"
-                } else if held {
-                    "hold"
-                } else {
-                    crate::caret::source()
-                },
-                // 注入这条路在目标 UI 线程上花掉的微秒数与 TSF 状态码：
-                // 调 INJECT_CACHE_MS / FRESH_MS 就看这两个数（-1 = 这一拍没走注入）
-                caret::inject_diag().0,
-                caret::inject_diag().1,
-                caret::inject_diag().3,
-                caret::inject_diag().2
+                "{}；tick 平均 {avg:.2}ms / 最大 {max:.2}ms（{n} 拍）；挪窗口 均/最大 {}；重画 均/最大 {}",
+                crate::mem::brief(true),
+                fmt2(mv),
+                fmt2(pt)
             ),
         );
     }
@@ -517,8 +608,132 @@ fn tick() {
         rt.last_move = Some(now);
     }
 
-    let changed = state_changed || moved;
+    // 机器人有自己的钟：眨眼、点头的中间帧没有事件可依，得靠时间推进。
+    // 它只在姿势真的变了时说「要重画」，静止时不空转（不然 165Hz 白白烧 CPU）。
+    let robot_frame = skin::robot::frame();
+    if robot_frame {
+        rt.fast_until = Some(Instant::now() + std::time::Duration::from_millis(ANIM_COOLDOWN_MS));
+    }
+
+    // ---- 落点：先算理想位置，再交给当前皮肤自己的推进器 ----
+    // 文字牌/圆点是 Snap（立刻到位），机器人是 Spring（有惯性，会被甩出去再拉回）。
+    // 推进必须**每拍**都跑：只在 changed 里推进的话，指针一停，弹簧走到半路就冻住了。
+    let size_now = present::current_size();
+    let dpi_raw = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(fg) };
+    let dpi = if dpi_raw == 0 { 96 } else { dpi_raw };
+    let policy = placement::Policy {
+        offset: (rt.theme.offset_x, rt.theme.offset_y),
+        anchor: rt.theme.anchor,
+        gap: rt.theme.anchor_gap,
+        shift: rt.theme.anchor_shift,
+        align: rt.theme.anchor_align,
+    };
+    // 死区只在指针**不动**时才有意义（吸掉人手 1px 的细颤）。指针正在动的时候
+    // 还留着 2px 死区，落点就会「攒够 2px 才跳一次」—— 慢速拖动看起来是一顿一顿的
+    // 抖动（老大 12-02 的反馈）。动的时候一律跟真实位置，1px 一步反而最顺。
+    let jitter = if pointer_active { 0 } else { rt.theme.jitter_px };
+    let target = if use_mouse {
+        Some(placement::mouse_target(
+            (caret_rect.left, caret_rect.top),
+            (rt.theme.mouse_offset_x, rt.theme.mouse_offset_y),
+            dpi,
+            jitter,
+            &mut rt.anchor,
+        ))
+    } else {
+        None
+    };
+    let desired = size_now.map(|(w, h)| match target {
+        Some(p) => p,
+        None => placement::place(&caret_rect, (w, h), dpi, &policy, None),
+    });
+
+    // 换皮肤时换推进器：只有机器人有弹簧，其余立刻到位
+    let want_spring = rt
+        .styles
+        .iter()
+        .find(|(s, _)| *s == state)
+        .map(|(_, l)| matches!(l, Look::Robot { .. }))
+        .unwrap_or(false);
+    if want_spring != rt.motion_is_spring {
+        rt.motion_is_spring = want_spring;
+        rt.motion = if want_spring {
+            skin::robot::motion()
+        } else {
+            Box::new(crate::motion::Snap::new())
+        };
+        if let Some(d) = desired {
+            rt.motion.reset(d);
+        }
+    }
+
+    let dt = Instant::now()
+        .duration_since(rt.motion_at)
+        .as_secs_f32()
+        .clamp(0.001, 0.05);
+    rt.motion_at = now;
+    let pos_now = match (desired, rt.last_show.is_some()) {
+        (Some(d), true) => Some(rt.motion.step(d, dt)),
+        // 还没上过屏：直接落到位，别让牌子从屏幕别处飞进来
+        (Some(d), false) => {
+            rt.motion.reset(d);
+            Some(d)
+        }
+        (None, _) => None,
+    };
+    let mut painted = false;
+
+    let changed = state_changed || moved || robot_frame;
+    // 跟着光标/指针移动时必须走高速节拍，否则一拍 20ms（50Hz）看着就是「掉帧、不跟手」。
+    // 以前这是靠「每帧都在交叉淡化」顺带点亮的；淡化改成只在同位置换内容时才有之后，
+    // 这里得自己把节拍撑住 —— 判定依据是「这一拍位置真的变了」。
+    if moved || robot_frame || rt.motion.speed() > 30.0 {
+        rt.fast_until = Some(Instant::now() + std::time::Duration::from_millis(150));
+    }
     let now = Instant::now();
+
+    // 采样结果广播出去。诊断日志与托盘提示都是订阅者 —— tick 不再自己拼日志、
+    // 也不在这里调 Shell_NotifyIcon（那会泵消息，等于在持锁路径里做跨进程调用）。
+    // 播的是「已确认的状态」：防抖窗口里的抖动值不该让托盘提示跟着闪。
+    let confirmed = if state_changed { state } else { rt.last_state.unwrap_or(state) };
+    signal::publish(&signal::Signal::Ime(confirmed));
+    // 状态切换本身就是一个事件：托盘提示只关心「现在是什么」，表情状态机关心
+    // 「刚才换了一下」。防抖已经在上面的 120ms 窗口里做过了，这里不会收到抖动值。
+    if state_changed {
+        signal::publish(&signal::Signal::Event(signal::Event::StateChanged {
+            from: rt.last_state.unwrap_or(state),
+            to: state,
+            exe: &proc_name,
+        }));
+    }
+    // 「在输入」的证据只认两样：状态真的换了，或者光标在文本里真的挪了。
+    // 打开窗口后第一次看到光标不算 —— 那只是「有个输入框」，不是「有人在打字」；
+    // 鼠标跟随也不算（切窗口、晃鼠标都会让机器人动起来）。
+    // 不装全局键盘钩子是刻意的：那要跨权限、会拖慢所有程序。
+    // 这是近似口径，明确标注为推断：原地连按同一个键、光标原地删除，它看不出来。
+    let had_prev_caret = rt.last_caret.is_some();
+    let input_evidence = state_changed || (!use_mouse && moved && had_prev_caret);
+    if input_evidence {
+        rt.last_evidence = Some(now);
+        if !rt.typing {
+            rt.typing = true;
+            signal::publish(&signal::Signal::Event(signal::Event::TypingStart {
+                exe: &proc_name,
+            }));
+        }
+    }
+    signal::publish(&signal::Signal::Caret(signal::CaretSample {
+        rect: caret_rect,
+        source: if use_mouse {
+            "mouse"
+        } else if held {
+            "hold"
+        } else {
+            crate::caret::source()
+        },
+        exe: &proc_name,
+        inject: caret::inject_diag(),
+    }));
 
     if changed {
         // 画什么状态，只认「已经确认过的」那一个：单纯因为光标移动而重排时，
@@ -540,34 +755,20 @@ fn tick() {
         // 外观没变（状态抖了一下，或者只是光标挪了位置）就不重排 —— 重排意味着重播动画，
         // 而屏幕上本来就是这个样子，白闪一下纯属浪费
         let same_look = rt.last_drawn.as_ref() == Some(&look);
-        let need_paint = !same_look || rt.last_show.is_none() || symbol::current_size().is_none();
-
-        let dpi_raw = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(fg) };
-        let dpi = if dpi_raw == 0 { 96 } else { dpi_raw };
-        let scale = dpi as f32 / 96.0;
-        // 鼠标模式的落点：贴着指针右下角。
-        // 再加一道抖动死区 —— 人手（尤其慢速移动时）有 ±1px、几十赫兹的细微颤动，
-        // 直接跟着走，牌子就会一直微微颤。这里维护一个「已经认下的目标点」，
-        // 只有当指针偏离它超过 jitter_px 才换目标，1px 级的来回就完全不动。
-        let target = if use_mouse {
-            let raw = (
-                caret_rect.left + (rt.theme.mouse_offset_x as f32 * scale).round() as i32,
-                caret_rect.top + (rt.theme.mouse_offset_y as f32 * scale).round() as i32,
-            );
-            let band = rt.theme.jitter_px.max(0);
-            match rt.anchor {
-                // 还在死区里：沿用旧目标点，牌子的位置和动画都不动
-                Some((ax, ay)) if (raw.0 - ax).abs() <= band && (raw.1 - ay).abs() <= band => {
-                    Some((ax, ay))
-                }
-                _ => {
-                    rt.anchor = Some(raw);
-                    Some(raw)
-                }
-            }
-        } else {
-            None
-        };
+        // 一次 render + UpdateLayeredWindow 实测 9~10ms（perf 日志的「重画」均值）。
+        // 快速甩动时每拍都重画，6ms 节拍被拖成约 15ms（≈68 次/秒）—— 这就是
+        // 「快动时帧数明显变少」。挪位置只要 ~1.4ms，所以移动照常每拍走，
+        // 脸在快速运动时先不重画（人眼也看不清），慢下来再补一帧。
+        let fast = rt.motion.speed() > 1200.0;
+        let pose_due = rt
+            .pose_at
+            .map(|t| now.duration_since(t).as_millis() >= 16)
+            .unwrap_or(true);
+        let need_paint = !same_look
+            || state_changed
+            || rt.last_show.is_none()
+            || size_now.is_none()
+            || (robot_frame && !fast && pose_due);
 
         if need_paint {
             // 一次画到位：之前是「先按光标逻辑画在一处，再立刻 move_to 到鼠标右下角」，
@@ -575,8 +776,10 @@ fn tick() {
             let face = match &look {
                 Look::Text { text, bg } => Face::Text { text, bg: *bg },
                 Look::Image { path } => Face::Image { path },
+                Look::Dot { bg } => Face::Dot { bg: *bg },
+                Look::Robot { ink } => Face::Robot { ink: *ink },
             };
-            let style = symbol::Style {
+            let style = skin::Style {
                 fg: rt.theme.fg,
                 font: &rt.theme.font,
                 size: rt.theme.size,
@@ -584,37 +787,43 @@ fn tick() {
                 opacity: rt.theme.opacity,
                 corner: rt.theme.corner,
                 image_size: rt.theme.image_size,
+                dot_size: rt.theme.dot_size,
+                robot_size: rt.theme.robot_size,
             };
-            let shown = symbol::show(
-                hwnd_of(rt),
-                &face,
-                &style,
-                (rt.theme.offset_x, rt.theme.offset_y),
-                &caret_rect,
-                dpi,
-                target,
-            );
+            // 机器人每帧都在动，但外观没变：这次重画是姿势驱动的，直接替换就好。
+            // 走交叉淡化等于每 6ms 把新帧和上一帧按 90% 混一次，眼睛会发糊。
+            if robot_frame && same_look && !state_changed {
+                present::skip_next_cross();
+            }
+            let t_show = Instant::now();
+            let shown =
+                present::show(hwnd_of(rt), &face, &style, &caret_rect, dpi, &policy, pos_now);
+            add_cost(&PAINT_COST, t_show.elapsed().as_secs_f32() * 1000.0);
+            rt.pose_at = Some(now);
+            painted = true;
             if let Some((x, y, w, h)) = shown {
-                log::write(
-                    "app",
-                    "debug",
-                    &format!(
-                        "文字牌显示于 ({x},{y}) {w}x{h}，caret=({},{}) src={}",
-                        caret_rect.left,
-                        caret_rect.top,
-                        if use_mouse { "mouse" } else { crate::caret::source() }
-                    ),
-                );
+                // 限流：跟手时每 6ms 一条会把日志写爆（每次写都要开文件，也拖慢呈现）。
+                // 500ms 一条足够诊断，状态切换这种关键帧照常记。
+                let due = rt
+                    .show_log_at
+                    .map(|t| now.duration_since(t).as_millis() >= 500)
+                    .unwrap_or(true);
+                if due || state_changed {
+                    rt.show_log_at = Some(now);
+                    log::write(
+                        "app",
+                        "debug",
+                        &format!(
+                            "文字牌显示于 ({x},{y}) {w}x{h}，caret=({},{}) src={}",
+                            caret_rect.left,
+                            caret_rect.top,
+                            if use_mouse { "mouse" } else { crate::caret::source() }
+                        ),
+                    );
+                }
             }
             rt.last_drawn = Some(look);
 
-            // 托盘提示跟着状态走，只有状态变化时才调用 Shell_NotifyIcon
-            if rt.last_tip_state != draw_state.key() {
-                rt.last_tip_state = draw_state.key();
-                let tip = format!("input-tip-ng · {}", draw_state.key());
-                let main = HWND(rt.window as *mut core::ffi::c_void);
-                let _ = tray::update_tip(main, &tip);
-            }
         }
         // 记下的必须是「画上去的那个」：否则把一次抖动记成新状态，
         // 等它抖回来时又会被当成一次真变化，白重排一遍
@@ -622,27 +831,25 @@ fn tick() {
         rt.last_caret = Some(caret_rect);
         rt.last_show = Some(now);
 
-        // 位置每拍都可能变，统一走 90ms ease-out 补间，不要瞬移
-        let caret_h = (caret_rect.bottom - caret_rect.top).max(1);
-        let frame_h = symbol::current_size().map(|(_w, h)| h).unwrap_or(0);
-        let (tx, ty) = match target {
-            Some(p) => p,
-            None => (
-                caret_rect.right + (rt.theme.offset_x as f32 * scale).round() as i32,
-                caret_rect.top + (caret_h - frame_h) / 2,
-            ),
-        };
-        if let Some((px, py)) = symbol::current_pos() {
-            if (px - tx).abs() + (py - ty).abs() > 1 {
-                rt.tween = Some((px, py, tx, ty, Instant::now()));
-            }
-        }
+        rt.tween = None;
     } else if let Some(shown_at) = rt.last_show {
         // hide_delay_ms < 0 表示永不渐隐：只在光标消失或切走窗口时收起
         let delay = rt.theme.hide_delay_ms;
         if delay >= 0 && now.duration_since(shown_at).as_millis() as i64 >= delay {
-            let _ = symbol::begin_hide(hwnd_of(rt));
+            let _ = present::begin_hide(hwnd_of(rt));
             rt.last_show = None;
+        }
+    }
+
+    // 只挪位置：复用像素，SetWindowPos 让 DWM 搬已有表面（约 1.4ms，比重画便宜一个量级）。
+    // 放在 changed 分支之外：指针停下后弹簧还在往回走，那些拍没有 changed，但位置要继续动。
+    if !painted && rt.last_show.is_some() {
+        if let (Some((x, y)), Some((cx, cy))) = (pos_now, present::current_pos()) {
+            if (x, y) != (cx, cy) {
+                let t = Instant::now();
+                present::move_to(hwnd_of(rt), x, y);
+                add_cost(&MOVE_COST, t.elapsed().as_secs_f32() * 1000.0);
+            }
         }
     }
 }
@@ -753,6 +960,15 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        signal::WM_TIP_UPDATE => {
+            // 托盘提示由信号槽投递过来：Shell_NotifyIcon 会泵消息，
+            // 放在消息循环里做，就不会和 tick 的锁缠在一起
+            if let Some(state) = InputState::from_index(wparam.0) {
+                let tip = format!("input-tip-ng · {}", state.key());
+                let _ = tray::update_tip(hwnd, &tip);
+            }
+            LRESULT(0)
+        }
         m if m != 0 && m == unsafe { TASKBAR_CREATED } => {
             let ok = tray::add(hwnd, "input-tip-ng");
             log::write("tray", if ok { "info" } else { "warn" }, "资源管理器重启，重新添加托盘图标");
@@ -778,9 +994,11 @@ pub fn run(autostarted: bool) -> i32 {
     let _ = log::ensure_dirs();
     let cfg = AppConfig::load();
     let theme = cfg.symbol_theme();
-    symbol::set_switch_ms(theme.switch_ms);
+    warn_missing_skin(&cfg, &theme);
+    present::set_switch_ms(theme.switch_ms);
+    present::set_animate(theme.animate);
     let styles: Vec<(InputState, Look)> =
-        ALL_STATES.iter().map(|s| (*s, cfg.symbol_look(*s))).collect();
+        crate::state::ALL.iter().map(|s| (*s, cfg.symbol_look(*s))).collect();
     let hide_rules = cfg.rules_hide();
     let show_rules = cfg.rules_show();
     let poll_ms = cfg.poll_interval_ms();
@@ -801,12 +1019,15 @@ pub fn run(autostarted: bool) -> i32 {
     // 日志、钩子 DLL、托盘图标会一起失效，界面看起来像「程序坏了」。这里直接把原因说出来。
     if let Some(err) = log::last_fail() {
         let text = format!(
-            "input-tip-ng 写不进数据目录：\n{}\n\n错误：{err}\n当前进程身份：{}\n\n\
-             如果是从「Files」或其它打包应用（微软商店应用）里双击启动的，\
-             它会把子进程关进同一个沙箱：日志、托盘图标、注入都会失效。\n\
-             请改用 Win+R 输入下面的路径启动：\n{}",
+            "input-tip-ng 写不进数据目录：\n{}\n\n错误：{err}\n进程身份：{}\n令牌细节：{}\n\n\
+             常见原因有两个：\n\
+             1) 从「Files」等打包应用里双击，子进程被关进 AppContainer 沙箱；\n\
+             2) exe 所在目录带「低完整性」标签，从这里启动的进程权限更低，写不了 %LOCALAPPDATA%。\n\
+             第 2 种要用管理员 PowerShell 把目录的默认完整性改回 Medium，再重新部署 exe。\n\n\
+             也可以先用 Win+R 输入下面的路径启动：\n{}",
             log::root_dir().display(),
             crate::token::describe(),
+            crate::token::detail(),
             std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "input-tip-ng.exe".into())
@@ -918,10 +1139,19 @@ pub fn run(autostarted: bool) -> i32 {
             if wired { "UIA 事件处理器已注册（唤醒 Chromium 无障碍树）" } else { "UIA 事件处理器注册失败" },
         );
 
-        let symbol_hwnd = symbol::create();
+        let symbol_hwnd = present::create();
         if symbol_hwnd.0.is_null() {
             log::error("app", "创建文字牌窗口失败，状态提示将不可用");
         }
+
+        // 订阅者：托盘提示与诊断日志。两个都只做内存操作或投递消息，
+        // 不在这里调 Shell_NotifyIcon / UIA —— 见 signal 模块开头的两条纪律。
+        let mut bus = signal::Bus::new();
+        bus.add(Box::new(signal::TrayTipSlot::new(hwnd)));
+        bus.add(Box::new(signal::CaretLogSlot::new()));
+        bus.add(Box::new(signal::EventLogSlot));
+        bus.add(Box::new(signal::RobotSlot));
+        signal::install(bus);
 
         {
             let mut guard = match RT.lock() {
@@ -938,14 +1168,14 @@ pub fn run(autostarted: bool) -> i32 {
                 idle_limit_ms: cfg.idle_limit_ms(),
                 last_fg: 0,
                 last_proc: String::new(),
-                last_tip_state: "",
                 last_state: None,
                 last_caret: None,
                 last_real: None,
                 last_show: None,
                 last_miss: None,
+                typing: false,
+                last_evidence: None,
                 pending_state: None,
-                log_at: None,
             mem_at: None,
                 last_move: None,
                 tween: None,
@@ -957,6 +1187,11 @@ pub fn run(autostarted: bool) -> i32 {
                 anim_ms: cfg.anim_interval_ms(),
                 ime_cache: None,
                 last_drawn: None,
+                show_log_at: None,
+                motion: Box::new(crate::motion::Snap::new()),
+                motion_is_spring: false,
+                motion_at: Instant::now(),
+                pose_at: None,
                 cfg_text: config_text(),
                 cfg_check: None,
                 poll_ms: poll_ms,
@@ -1008,7 +1243,14 @@ pub fn run(autostarted: bool) -> i32 {
                 continue;
             }
 
-            let remain = next_tick.duration_since(now).as_millis().clamp(1, 1000) as u32;
+            // 必须重新取一次 now：这里是处理消息、甚至跑完 tick() 之后的等待点，
+            // 而 `now` 是循环开头抓的。用旧值算等待，等于把这一拍已经花掉的时间
+            // 又加进等待里 —— tick 花 7ms 时周期变成 2×7+6=20ms，快速跟随直接掉到
+            // 45 次/秒（12-02 实测）。用新值才是真正的「补到 deadline」。
+            let remain = next_tick
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 1000) as u32;
             MsgWaitForMultipleObjectsEx(None, remain, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
 
@@ -1016,5 +1258,8 @@ pub fn run(autostarted: bool) -> i32 {
         log::info("app", "退出");
         let _ = CloseHandle(mutex);
     }
+    // 退出前放掉 Direct2D / DirectWrite：对象活到 ExitProcess 的话，
+    // DLL 卸载回调会把退出码改写成 0x87A，脚本里 `--exit` 就判不出成败了
+    present::release();
     0
 }

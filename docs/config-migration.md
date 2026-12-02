@@ -65,3 +65,24 @@ bongo-cat.exe, Code.exe, DingTalk.exe, QQ.exe, Typora.exe, Weixin.exe, msedge.ex
 2. 按上表生成新 %LOCALAPPDATA%\input-tip-ng\config.ini。
 3. 旧文件不动，日志记录迁移结果；新配置已存在时不覆盖。
 4. 迁移后提示对比一次视觉效果，确认颜色/字号/位置一致。
+
+## 6. 新版内部的语义变更（与旧版无关，但会影响手改配置）
+
+### 6.1 `[inject] exes` 从「白名单」改成「追加」（第二十三轮）
+
+| 项 | 旧语义 | 新语义 |
+| --- | --- | --- |
+| `exes` 留空 | 所有程序都注入 | 只用内置名单（`config::BUILTIN_INJECT_EXES`） |
+| `exes` 有值 | 只有列出的注入 | 在内置名单之外**追加**这些 |
+| `exes=*` | 无 | 所有程序都注入（原来「空 = 全部」的显式写法） |
+| `exes_exclude` | 无 | 新增，命中即不注入，优先级最高 |
+
+判定顺序：`enabled=false` → 关闭；命中 `exes_exclude` → 否；命中 `exes` → 是；
+`exes=*` → 是；命中内置名单 → 是；否则否。
+
+为什么要改：内置名单原先作为默认值写在 config.ini 里，而默认值只补「缺失的键」，
+所以往默认列表里加一项对已存在的配置永远无效——`QQ.exe` 因此一直没被注入（详见
+`handoff-2026-12-01.md` 7.1 / 7.2）。现在加内置项对所有配置立刻生效。
+
+副作用（要记住）：从 config.ini 的 `exes` 里删掉某个内置程序**不会**让它停止注入，
+得写进 `exes_exclude`。排障用 `--inject-verdict <exe...>`。
