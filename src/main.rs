@@ -12,6 +12,7 @@
 mod app;
 mod autostart;
 mod baseline;
+mod bot;
 mod caret;
 mod config;
 mod icon;
@@ -73,6 +74,8 @@ input-tip-ng —— InputTip 的 Rust 重写版
   input-tip-ng --mem-loop [次数]    连打 N 次光标探测，看内存/线程/句柄涨在哪一级
   input-tip-ng --watch <pid> [秒]   每秒采样另一进程的内存/GDI/USER/句柄（查高位来源）
   input-tip-ng --settings           打开设置窗口
+  input-tip-ng --bot <命令>  给运行中的机器人发一条表情命令（命名管道），例如
+                                     --bot pose yaw=0.8 ttl=1200；也支持 mood nod hold=800 / clear
   input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次文字牌（校色/校字号用）；
                                      逗号分隔多个状态可交替刷新，比如 --preview CN,EN
   input-tip-ng --version             显示版本
@@ -132,6 +135,7 @@ fn main() -> ExitCode {
         "--watch" => with_com(cmd_watch),
         "--settings" => with_com(cmd_settings),
         "--preview" => cmd_preview(args.get(1).map(String::as_str).unwrap_or("CN")),
+        "--bot" => cmd_bot(args.get(1).map(String::as_str).unwrap_or("")),
         "" | "--autostart" => cmd_run(cmd == "--autostart"),
         other => {
             eprintln!("未知参数: {other}\n");
@@ -866,6 +870,23 @@ fn cmd_probe() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn cmd_bot(cmd: &str) -> ExitCode {
+    if cmd.trim().is_empty() {
+        eprintln!("用法: input-tip-ng --bot \"pose yaw=0.8 ttl=1200\"");
+        return ExitCode::from(2);
+    }
+    match bot::send(cmd) {
+        Ok(()) => {
+            println!("已发送: {}", cmd.trim());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn cmd_exit() -> ExitCode {

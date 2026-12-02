@@ -306,6 +306,11 @@ fn tick() {
 
 fn tick_inner() {
     HEARTBEAT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // 外部控制的命令在每拍开头应用：表情是皮肤自己的事，这里只转交
+    for line in crate::bot::drain() {
+        log::write("bot", "debug", &format!("收到命令: {line}"));
+        skin::robot::apply_command(&line);
+    }
     // 用 try_lock 而不是 lock：tick 里会调 Shell_NotifyIcon / UIA 这类跨进程接口，它们会泵消息，
     // 泵进来的消息万一也想拿这把锁，lock() 就是同一线程二次加锁 —— 整个程序永久卡死。
     // try_lock 最坏只是跳过这一拍并留一条日志。
@@ -1232,7 +1237,8 @@ pub fn run(autostarted: bool) -> i32 {
         );
 
         spawn_watchdog();
-        log::info("app", "常驻进程已就绪");
+        crate::bot::start_server();
+        log::info("app", "常驻进程已就绪（bot 管道 \\.\\pipe\\input-tip-ng-bot）");
 
         // 消息循环自己充当节拍器：WM_TIMER 的粒度被系统 tick 卡在 15.6ms（约 64Hz），
         // 改用 MsgWaitForMultipleObjectsEx 的超时来等，配合 timeBeginPeriod(1) 实测 6.2ms。

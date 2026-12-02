@@ -13,6 +13,7 @@ pub mod chip;
 pub mod dot;
 pub mod image;
 pub mod robot;
+pub mod robot_draw;
 
 use std::rc::Rc;
 use std::time::Instant;

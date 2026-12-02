@@ -86,9 +86,23 @@ impl Pose {
     const NEUTRAL: Pose = Pose { open: 1.0, yaw: 0.0, pitch: 0.0, drop: 0.0, squash: 0.0 };
 }
 
+/// 外部命令钉住的一帧姿势（端侧模型 / 其他应用用）
+struct Manual {
+    pose: Pose,
+    until: Instant,
+}
+
 struct Brain {
     mood: Mood,
     mood_at: Instant,
+    /// 外部命令指定的心情时长（None = 用 Mood 自带的 life）
+    mood_until: Option<Instant>,
+    /// 外部命令钉住的姿势；优先级高于心情
+    manual: Option<Manual>,
+    /// 凝视：眼睛/头看向指针移动方向（慢速时也成立），停下后自然回正
+    gaze: f32,
+    gaze_to: f32,
+    gaze_at: Instant,
     next_blink: Instant,
     /// 上一次看到的光标 x，用来判断「往哪边转头」
     last_x: Option<i32>,
@@ -103,6 +117,11 @@ impl Brain {
         Brain {
             mood: Mood::Idle,
             mood_at: now,
+            mood_until: None,
+            manual: None,
+            gaze: 0.0,
+            gaze_to: 0.0,
+            gaze_at: now,
             // 别一出现就眨眼：先让人看清它是什么
             next_blink: now + Duration::from_millis(2200),
             last_x: None,
@@ -127,10 +146,16 @@ impl Brain {
 
     /// 由心情与进度算这一帧的姿势。过渡统一走一条缓出曲线，节奏才对得齐。
     fn pose(&self, now: Instant) -> Pose {
+        // 外部命令钉住的姿势优先：端侧模型直接控制时，内置表情让路
+        if let Some(m) = &self.manual {
+            if now < m.until {
+                return m.pose;
+            }
+        }
         let t = now.duration_since(self.mood_at).as_secs_f32();
         let life = self.mood.life().as_secs_f32();
         let k = if life > 0.0 { (t / life).clamp(0.0, 1.0) } else { 0.0 };
-        match self.mood {
+        let mut p = match self.mood {
             Mood::Idle => Pose::NEUTRAL,
             // 闭眼：快速下去、短停、快速上来（前 35% 闭合）
             Mood::Blink => {
@@ -157,6 +182,77 @@ impl Brain {
                     ..Pose::NEUTRAL
                 }
             }
+        };
+        // 凝视：叠在心情姿势之上，幅度比「转头」小 —— 是「看着你」而不是「扭一下头」
+        p.yaw = (p.yaw + self.gaze * 0.5).clamp(-1.0, 1.0);
+        p.pitch += self.gaze.abs() * 0.05;
+        p
+    }
+
+    /// 外部命令：端侧模型 / 其他应用通过命名管道调进来。
+    fn apply(&mut self, line: &str, now: Instant) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.is_empty() {
+            return;
+        }
+        let head = tokens[0];
+        let pairs: Vec<(&str, &str)> = if head.contains('=') {
+            tokens.iter().filter_map(|t| t.split_once('=')).collect()
+        } else {
+            tokens[1..].iter().filter_map(|t| t.split_once('=')).collect()
+        };
+        let get = |k: &str| pairs.iter().find(|(a, _)| *a == k).map(|(_, v)| *v);
+        let num = |k: &str, def: f32| {
+            get(k)
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(def)
+        };
+        if head == "clear" {
+            self.manual = None;
+            self.mood = Mood::Idle;
+            self.mood_until = None;
+            return;
+        }
+        let mood_key = pairs.iter().any(|(k, _)| *k == "mood");
+        if head == "mood" || mood_key {
+            let name = get("mood").or_else(|| tokens.get(1).copied()).unwrap_or("idle");
+            let mood = match name {
+                "blink" => Mood::Blink,
+                "look-left" | "look-l" => Mood::Look(-1),
+                "look-right" | "look-r" => Mood::Look(1),
+                "look" => Mood::Look(0),
+                "nod" => Mood::Nod,
+                "think" => Mood::Think,
+                _ => Mood::Idle,
+            };
+            let hold = num("hold", 0.0).clamp(0.0, 60_000.0) as u64;
+            self.manual = None;
+            self.mood = mood;
+            self.mood_at = now;
+            self.mood_until = if hold > 0 {
+                Some(now + Duration::from_millis(hold))
+            } else {
+                None
+            };
+            return;
+        }
+        // pose 或直接给字段（open=… yaw=…）都接受
+        let has_pose_key = pairs
+            .iter()
+            .any(|(k, _)| matches!(*k, "open" | "yaw" | "pitch" | "drop" | "squash"));
+        if head == "pose" || has_pose_key {
+            let ttl = num("ttl", 1500.0).clamp(0.0, 60_000.0) as u64;
+            let pose = Pose {
+                open: num("open", 1.0).clamp(0.0, 1.0),
+                yaw: num("yaw", 0.0).clamp(-1.0, 1.0),
+                pitch: num("pitch", 0.0).clamp(-1.0, 1.0),
+                drop: num("drop", 0.0).clamp(-0.2, 0.3),
+                squash: num("squash", 0.0).clamp(-1.0, 1.0),
+            };
+            self.manual = Some(Manual {
+                pose,
+                until: now + Duration::from_millis(ttl),
+            });
         }
     }
 }
@@ -183,7 +279,13 @@ pub fn feed(signal: &Signal) {
             Signal::Caret(sample) => {
                 if let Some(prev) = b.last_x {
                     let dx = sample.rect.left - prev;
-                    if dx.abs() >= 12 {
+                    if sample.source == "mouse" {
+                        // 跟鼠标时眼睛/头持续看向移动方向；停下后 gaze_to 自然回落
+                        if dx.abs() >= 1 {
+                            b.gaze_to = (dx as f32 / 22.0).clamp(-1.0, 1.0);
+                            b.gaze_at = now;
+                        }
+                    } else if dx.abs() >= 12 {
                         b.set_mood(Mood::Look(dx.signum() as i8), now);
                     }
                 }
@@ -215,13 +317,37 @@ pub fn frame() -> bool {
             b.mood = m;
             b.mood_at = now - m.life().mul_f32(peak_frac(m));
         }
-        // 心情到点回 idle
+        // 外部命令到点就释放：钉住的姿势、指定的心情时长
+        if let Some(m) = &b.manual {
+            if now >= m.until {
+                b.manual = None;
+            }
+        }
+        if let Some(t) = b.mood_until {
+            if now >= t {
+                b.mood = Mood::Idle;
+                b.mood_until = None;
+            }
+        }
+        // 心情到点回 idle（外部指定了时长就按时长，不再叠 life）
         let life = b.mood.life();
-        if b.mood != Mood::Idle && !life.is_zero() && now.duration_since(b.mood_at) >= life {
+        if b.mood_until.is_none()
+            && b.mood != Mood::Idle
+            && !life.is_zero()
+            && now.duration_since(b.mood_at) >= life
+        {
             b.mood = Mood::Idle;
         }
-        // 闲着才眨眼：正在点头/思考时再插一个眨眼，看起来像抽搐
-        if b.mood == Mood::Idle && now >= b.next_blink {
+        // 凝视回正：指针停下 700ms 后缓缓看回正前方
+        if now.duration_since(b.gaze_at).as_millis() > 700 {
+            b.gaze_to = 0.0;
+        }
+        b.gaze += (b.gaze_to - b.gaze) * 0.12;
+        if b.gaze.abs() < 0.01 {
+            b.gaze = 0.0;
+        }
+        // 闲着才眨眼：正在点头/思考时再插一个眨眼，看起来像抽搐；外部钉住姿势时也不眨
+        if b.manual.is_none() && b.mood == Mood::Idle && now >= b.next_blink {
             b.mood = Mood::Blink;
             b.mood_at = now;
             let span = 2600 + (b.next_u32() % 2600) as u64; // 2.6—5.2 秒
@@ -230,6 +356,12 @@ pub fn frame() -> bool {
         let pose = b.pose(now);
         mark_if_changed(&mut b, pose)
     })
+}
+
+/// 外部命令入口（app 每拍把管道收到的行转交进来）
+pub fn apply_command(line: &str) {
+    let now = Instant::now();
+    BRAIN.with(|b| b.borrow_mut().apply(line, now));
 }
 
 /// 当前心情（排障 / 调试用）
@@ -266,7 +398,7 @@ fn peak_frac(mood: Mood) -> f32 {
 }
 
 /// 调试开关：把速度钉死，用来截图核对速度拉伸（`ITNG_ROBOT_VEL=1400,0`，正常使用碰不到）
-fn forced_vel() -> Option<(f32, f32)> {
+pub(super) fn forced_vel() -> Option<(f32, f32)> {
     let v = std::env::var("ITNG_ROBOT_VEL").ok()?;
     let mut it = v.split(',');
     let x = it.next()?.trim().parse().ok()?;
@@ -330,9 +462,14 @@ fn lighten(color: u32, amount: f32) -> u32 {
     (f((color >> 16) & 0xFF) << 16) | (f((color >> 8) & 0xFF) << 8) | f(color & 0xFF)
 }
 
-/// 画一帧机器人。`ink` 是状态色（右下角小圆点），`body` 是本体色，
-/// `vel` 是当前速度（像素/秒，用来做移动时的拉长/压扁）。底色透明。
+/// 渲染入口：软件光栅化（见 `robot_draw`）。旧的 D2D 版本保留作对照。
 pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> Option<Rendered> {
+    crate::skin::robot_draw::render(ink, body, vel, style, dpi)
+}
+
+/// 旧的 D2D 版本（不做抗锯齿，已不建议用；保留是为了对照/回退）
+#[allow(dead_code)]
+fn render_d2d(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> Option<Rendered> {
     let head = body;
     let vel = forced_vel().unwrap_or(vel);
     let scale = dpi as f32 / 96.0;
