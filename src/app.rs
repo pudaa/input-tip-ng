@@ -131,6 +131,8 @@ struct Runtime {
     /// 上一次重画时用的速度（px/s）：速度变化也要触发重画，否则停下后
     /// 身体会一直停在最后一次拉伸的形状里，直到别的状态变化才弹回圆形。
     paint_speed: f32,
+    /// 上一次重画时的速度向量：方向变了也要重画（不然会一直保持旧方向的竖条/横条）
+    paint_vel: (f32, f32),
     /// 上一次读到的配置内容：内容变了才热加载（比 mtime 稳，不会被「往同一个文件里
     /// 写同样内容」这种自激操作带进死循环）
     cfg_text: Option<String>,
@@ -746,6 +748,12 @@ fn tick_inner() {
         },
         exe: &proc_name,
         inject: caret::inject_diag(),
+        pointer: cursor_now,
+        symbol: present::current_pos().map(|(x, y)| {
+            let (ix, iy) = present::current_inset();
+            let (aw, ah) = present::current_anchor_size().unwrap_or((0, 0));
+            (x + ix + aw / 2, y + iy + ah / 2)
+        }),
     }));
 
     if changed {
@@ -772,22 +780,30 @@ fn tick_inner() {
         // 快速甩动时每拍都重画，6ms 节拍被拖成约 15ms（≈68 次/秒）—— 这就是
         // 「快动时帧数明显变少」。挪位置只要 ~1.4ms，所以移动照常每拍走，
         // 脸在快速运动时先不重画（人眼也看不清），慢下来再补一帧。
-        let speed = rt.motion.speed();
-        let fast = speed > 1200.0;
+        let (vx, vy) = rt.motion.velocity();
+        let speed = (vx * vx + vy * vy).sqrt();
         let pose_due = rt
             .pose_at
             .map(|t| now.duration_since(t).as_millis() >= 16)
             .unwrap_or(true);
-        // 速度变化同样要重画：拉长是按速度算的，指针停下后速度归零，
-        // 若只靠情绪帧触发重画，身体会一直停在最后一次拉伸的形状里。
-        let stretch_due =
-            (speed - rt.paint_speed).abs() > 120.0 || (speed < 20.0 && rt.paint_speed >= 20.0);
+        // 速度或**方向**变了都要重画：形变的方向来自速度向量，只看速度大小的话，
+        // 先向下再横着走会一直保持「竖条」。方向差用点积算，超过 ~14° 就补一帧。
+        let (pvx, pvy) = rt.paint_vel;
+        let pspeed = (pvx * pvx + pvy * pvy).sqrt();
+        let dir_due = speed > 120.0
+            && pspeed > 120.0
+            && ((vx * pvx + vy * pvy) / (speed * pspeed)).clamp(-1.0, 1.0) < 0.97;
+        let stretch_due = (speed - rt.paint_speed).abs() > 120.0
+            || (speed < 20.0 && rt.paint_speed >= 20.0)
+            || dir_due;
+        // 软件光栅一次只要 ~1.6ms，不必再像 D2D 时代那样「快速运动就完全不重画」；
+        // 只按 60Hz 限一下姿势重画，位置照旧每拍 SetWindowPos。
         let need_paint = !same_look
             || state_changed
             || rt.last_show.is_none()
             || size_now.is_none()
-            || (robot_frame && !fast && pose_due)
-            || (stretch_due && !fast && pose_due);
+            || (robot_frame && pose_due)
+            || (stretch_due && pose_due);
 
         if need_paint {
             // 一次画到位：之前是「先按光标逻辑画在一处，再立刻 move_to 到鼠标右下角」，
@@ -824,6 +840,7 @@ fn tick_inner() {
             add_cost(&PAINT_COST, t_show.elapsed().as_secs_f32() * 1000.0);
             rt.pose_at = Some(now);
             rt.paint_speed = speed;
+            rt.paint_vel = (vx, vy);
             painted = true;
             if let Some((x, y, w, h)) = shown {
                 // 限流：跟手时每 6ms 一条会把日志写爆（每次写都要开文件，也拖慢呈现）。
@@ -1217,6 +1234,7 @@ pub fn run(autostarted: bool) -> i32 {
                 motion_at: Instant::now(),
                 pose_at: None,
                 paint_speed: 0.0,
+                paint_vel: (0.0, 0.0),
                 cfg_text: config_text(),
                 cfg_check: None,
                 poll_ms: poll_ms,

@@ -66,6 +66,10 @@ pub struct CaretSample<'a> {
     pub exe: &'a str,
     /// 注入那一路的（DLL 内微秒, TSF 状态码, 原因码, 宿主往返微秒）
     pub inject: (i32, i32, i32, i64),
+    /// 指针屏幕坐标（取不到为 None）
+    pub pointer: Option<(i32, i32)>,
+    /// 牌子锚点中心的屏幕坐标：皮肤想「看着指针」时自己减一下
+    pub symbol: Option<(i32, i32)>,
 }
 
 pub enum Signal<'a> {

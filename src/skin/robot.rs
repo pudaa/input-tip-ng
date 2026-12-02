@@ -99,10 +99,14 @@ struct Brain {
     mood_until: Option<Instant>,
     /// 外部命令钉住的姿势；优先级高于心情
     manual: Option<Manual>,
-    /// 凝视：眼睛/头看向指针移动方向（慢速时也成立），停下后自然回正
+    /// 凝视：眼睛/头看向「移动方向」（跟鼠标）或「指针位置」（跟光标），停下后自然回正
     gaze: f32,
     gaze_to: f32,
+    gaze_pitch: f32,
+    gaze_pitch_to: f32,
     gaze_at: Instant,
+    /// 上一拍光标 y：跟鼠标时要算纵向移动方向
+    last_y: Option<i32>,
     next_blink: Instant,
     /// 上一次看到的光标 x，用来判断「往哪边转头」
     last_x: Option<i32>,
@@ -121,7 +125,10 @@ impl Brain {
             manual: None,
             gaze: 0.0,
             gaze_to: 0.0,
+            gaze_pitch: 0.0,
+            gaze_pitch_to: 0.0,
             gaze_at: now,
+            last_y: None,
             // 别一出现就眨眼：先让人看清它是什么
             next_blink: now + Duration::from_millis(2200),
             last_x: None,
@@ -185,7 +192,8 @@ impl Brain {
         };
         // 凝视：叠在心情姿势之上，幅度比「转头」小 —— 是「看着你」而不是「扭一下头」
         p.yaw = (p.yaw + self.gaze * 0.5).clamp(-1.0, 1.0);
-        p.pitch += self.gaze.abs() * 0.05;
+        p.pitch = (p.pitch + self.gaze_pitch * 0.30 + self.gaze.abs() * 0.03)
+            .clamp(-1.0, 1.0);
         p
     }
 
@@ -277,19 +285,36 @@ pub fn feed(signal: &Signal) {
             Signal::Event(Event::ProcChanged { .. }) => b.set_mood(Mood::Look(0), now),
             // 光标横着挪了：回头跟过去。只认明显位移，光标呼吸抖动不算
             Signal::Caret(sample) => {
-                if let Some(prev) = b.last_x {
-                    let dx = sample.rect.left - prev;
-                    if sample.source == "mouse" {
-                        // 跟鼠标时眼睛/头持续看向移动方向；停下后 gaze_to 自然回落
-                        if dx.abs() >= 1 {
+                if sample.source == "mouse" {
+                    // 跟鼠标：看着**移动方向**（横纵都要，不是只看 x）
+                    if let (Some(prev_x), Some(prev_y)) = (b.last_x, b.last_y) {
+                        let dx = sample.rect.left - prev_x;
+                        let dy = sample.rect.top - prev_y;
+                        if dx.abs() + dy.abs() >= 1 {
                             b.gaze_to = (dx as f32 / 22.0).clamp(-1.0, 1.0);
+                            b.gaze_pitch_to = (-(dy as f32) / 22.0).clamp(-1.0, 1.0);
                             b.gaze_at = now;
                         }
-                    } else if dx.abs() >= 12 {
-                        b.set_mood(Mood::Look(dx.signum() as i8), now);
+                    }
+                } else {
+                    // 跟光标：看着**指针的位置**（相对牌子中心），不是光标移动方向
+                    if let (Some(p), Some(s)) = (sample.pointer, sample.symbol) {
+                        let dx = (p.0 - s.0) as f32;
+                        let dy = (p.1 - s.1) as f32;
+                        b.gaze_to = (dx / 140.0).clamp(-1.0, 1.0);
+                        b.gaze_pitch_to = (-dy / 140.0).clamp(-1.0, 1.0);
+                        b.gaze_at = now;
+                    }
+                    // 光标大幅横移时保留原来的「转头」小表情
+                    if let Some(prev) = b.last_x {
+                        let dx = sample.rect.left - prev;
+                        if dx.abs() >= 12 {
+                            b.set_mood(Mood::Look(dx.signum() as i8), now);
+                        }
                     }
                 }
                 b.last_x = Some(sample.rect.left);
+                b.last_y = Some(sample.rect.top);
             }
             _ => {}
         }
@@ -341,10 +366,15 @@ pub fn frame() -> bool {
         // 凝视回正：指针停下 700ms 后缓缓看回正前方
         if now.duration_since(b.gaze_at).as_millis() > 700 {
             b.gaze_to = 0.0;
+            b.gaze_pitch_to = 0.0;
         }
         b.gaze += (b.gaze_to - b.gaze) * 0.12;
+        b.gaze_pitch += (b.gaze_pitch_to - b.gaze_pitch) * 0.12;
         if b.gaze.abs() < 0.01 {
             b.gaze = 0.0;
+        }
+        if b.gaze_pitch.abs() < 0.01 {
+            b.gaze_pitch = 0.0;
         }
         // 闲着才眨眼：正在点头/思考时再插一个眨眼，看起来像抽搐；外部钉住姿势时也不眨
         if b.manual.is_none() && b.mood == Mood::Idle && now >= b.next_blink {
