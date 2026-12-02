@@ -491,9 +491,14 @@ fn tick_inner() {
     // 指针正在动的时候不沿用旧位置：那会让牌子在鼠标移动期间钉在 1 秒前的坐标上，
     // 等指针停下才「啪」地跳到鼠标（12-02 反馈的「停住 1 秒再跟上」）。
     // 沿用只对「指针没动静、光标偶尔漏一拍」有意义。
-    if real_caret.is_none() && !pointer_active {
+    if real_caret.is_none() {
+        // 指针动时也保留一个**很短的**桥接窗口：文字光标会闪烁（Word 尤其明显），
+        // GTI 在「灭」的半拍返回 None。以前这时只要指针一动就直接退回鼠标，
+        // 一帧后光标又回来 —— 屏幕上就是「跑回鼠标再弹回光标」（Word 稳定复现）。
+        // 1.5s 足够跨过闪烁周期，又不会像旧版那样把牌子钉在 1 秒前的坐标上。
+        let limit = if pointer_active { 1500 } else { LAST_REAL_HOLD_MS };
         if let Some((r, at)) = rt.last_real {
-            if now_probe.duration_since(at).as_millis() < LAST_REAL_HOLD_MS {
+            if now_probe.duration_since(at).as_millis() < limit {
                 real_caret = Some(r);
                 real_source = "hold";
                 held = true;
