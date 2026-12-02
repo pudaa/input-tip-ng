@@ -94,7 +94,9 @@ struct Brain {
     mood_until: Option<Instant>,
     /// 外部命令钉住的姿势；优先级高于心情
     manual: Option<Manual>,
-    /// 凝视：眼睛/头看向「移动方向」（跟鼠标）或「指针位置」（跟光标），停下后自然回正
+    /// 是否在输入：决定跟光标时「看插入点」还是「看鼠标」
+    typing: bool,
+    /// 凝视：眼睛/头看向「移动方向」（跟鼠标）或「插入点/指针」（跟光标），停下后自然回正
     gaze: f32,
     gaze_to: f32,
     gaze_pitch: f32,
@@ -118,6 +120,7 @@ impl Brain {
             mood_at: now,
             mood_until: None,
             manual: None,
+            typing: false,
             gaze: 0.0,
             gaze_to: 0.0,
             gaze_pitch: 0.0,
@@ -272,13 +275,22 @@ pub fn feed(signal: &Signal) {
         let mut b = b.borrow_mut();
         match signal {
             // 开始打字：点一下头应一声
-            Signal::Event(Event::TypingStart { .. }) => b.set_mood(Mood::Nod, now),
+            Signal::Event(Event::TypingStart { .. }) => {
+                b.typing = true;
+                b.set_mood(Mood::Nod, now);
+            }
             // 停下来了：眼睛半眯往上看，像在想「接下来写什么」
-            Signal::Event(Event::TypingStop { .. }) => b.set_mood(Mood::Think, now),
+            Signal::Event(Event::TypingStop { .. }) => {
+                b.typing = false;
+                b.set_mood(Mood::Think, now);
+            }
             // 中英切换：眨一下眼当确认，比整块闪一下安静
             Signal::Event(Event::StateChanged { .. }) => b.set_mood(Mood::Blink, now),
             // 换应用：正眼看一下（转头幅度 0，等同于「重新聚焦」）
-            Signal::Event(Event::ProcChanged { .. }) => b.set_mood(Mood::Look(0), now),
+            Signal::Event(Event::ProcChanged { .. }) => {
+                b.typing = false;
+                b.set_mood(Mood::Look(0), now);
+            }
             // 光标横着挪了：回头跟过去。只认明显位移，光标呼吸抖动不算
             Signal::Caret(sample) => {
                 if sample.source == "mouse" {
@@ -293,12 +305,29 @@ pub fn feed(signal: &Signal) {
                         b.gaze_at = now;
                     }
                 } else {
-                    // 跟光标：看着**指针的位置**（相对牌子中心），不是光标移动方向
-                    if let (Some(p), Some(s)) = (sample.pointer, sample.symbol) {
-                        let dx = (p.0 - s.0) as f32;
-                        let dy = (p.1 - s.1) as f32;
-                        b.gaze_to = (dx / 110.0).clamp(-1.0, 1.0);
-                        b.gaze_pitch_to = (-dy / 110.0).clamp(-1.0, 1.0);
+                    // 跟光标分两种：输入中看**插入点**（表示在关注你的输入），
+                    // 没输入时看鼠标指针（像在等你点）。
+                    let focus = if b.typing {
+                        sample.symbol.map(|s| {
+                            let cx = sample.rect.left as f32
+                                + (sample.rect.right - sample.rect.left) as f32 / 2.0;
+                            let cy = sample.rect.top as f32
+                                + (sample.rect.bottom - sample.rect.top) as f32 / 2.0;
+                            (cx - s.0 as f32, cy - s.1 as f32)
+                        })
+                    } else {
+                        match (sample.pointer, sample.symbol) {
+                            (Some(p), Some(s)) => {
+                                Some(((p.0 - s.0) as f32, (p.1 - s.1) as f32))
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some((dx, dy)) = focus {
+                        // 插入点离牌子很近，除数要小一点才看得出「在看」
+                        let div = if b.typing { 55.0 } else { 110.0 };
+                        b.gaze_to = (dx / div).clamp(-1.0, 1.0);
+                        b.gaze_pitch_to = (-dy / div).clamp(-1.0, 1.0);
                         b.gaze_at = now;
                     }
                     // 光标大幅横移时保留原来的「转头」小表情

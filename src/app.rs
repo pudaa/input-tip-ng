@@ -525,7 +525,8 @@ fn tick_inner() {
             _ => false,
         };
         if let Some((r, at)) = rt.last_real {
-            if pointer_near || now_probe.duration_since(at).as_millis() < limit {
+            // 在输入：位置必须钉在光标上，绝不因为探测漏拍而弹去鼠标
+            if rt.typing || pointer_near || now_probe.duration_since(at).as_millis() < limit {
                 real_caret = Some(r);
                 real_source = "hold";
                 held = true;
