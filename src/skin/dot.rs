@@ -53,7 +53,7 @@ pub fn render(bg: u32, style: &Style, dpi: u32) -> Option<Rendered> {
                 );
             }
         }
-        Some(Rendered { pixels, width: side, height: side, play: None })
+        Some(Rendered { pixels, width: side, height: side, play: None, anchor: None })
     })
     .flatten()
 }

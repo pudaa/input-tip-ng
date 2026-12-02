@@ -78,7 +78,7 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("symbol", "dot_size", "10"),
     ("symbol", "robot_size", "22"),
     // 机器人本体颜色（深灰）。状态色只用于右下角的小圆点
-    ("symbol", "robot_body", "0x3C3C41"),
+    ("symbol", "robot_body", "0x121214"),
     // 关掉后不做淡入淡出与交叉淡化，直接切换（有人就是不喜欢动效）
     ("symbol", "animate", "true"),
     // 鼠标模式的偏移：贴着指针右下角，太大就会和指针「拆成两组」
@@ -766,7 +766,7 @@ impl AppConfig {
             anchor_align: Align::parse(&raw("anchor_align", "center")),
             dot_size: num("dot_size", 10.0).clamp(2.0, 64.0),
             robot_size: num("robot_size", 22.0).clamp(10.0, 96.0),
-            robot_body: parse_color(&raw("robot_body", "0x3C3C41")).unwrap_or(0x3C3C41),
+            robot_body: parse_color(&raw("robot_body", "0x121214")).unwrap_or(0x121214),
             animate: flag("animate", true),
             skin: raw("skin", "text"),
         }

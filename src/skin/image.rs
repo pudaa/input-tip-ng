@@ -123,7 +123,7 @@ pub fn render(path: &str, style: &Style, dpi: u32) -> Option<Rendered> {
     let pixels = raster.frames.first()?.clone();
     let (width, height) = (raster.width, raster.height);
     let play = if raster.animated() { Some(Play::new(raster)) } else { None };
-    Some(Rendered { pixels, width, height, play })
+    Some(Rendered { pixels, width, height, play, anchor: None })
 }
 
 fn decode(path: &Path, side_px: i32) -> Option<Raster> {

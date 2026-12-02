@@ -90,6 +90,9 @@ struct Frame {
     x: i32,
     y: i32,
     opacity: u8,
+    /// 画布内「该被锚定」的盒子（x,y,w,h）。文字/圆点就是整张画布；
+    /// 机器人是头本身，状态圆点挂在画布外侧不参与落点计算。
+    anchor: (i32, i32, i32, i32),
 }
 
 /// 动画只有两种形态，且同一时刻只有一种在跑：
@@ -256,12 +259,12 @@ fn compose(prev: &Frame, cur: &Frame, t: f32) -> Frame {
     // 合成只会把旧位置的像素一起画进来。直接返回新帧，宁可少一段过渡也不要残影。
     let area = |f: &Frame| (f.width as i64) * (f.height as i64);
     if (width as i64) * (height as i64) > area(cur).max(area(prev)) * 2 {
-        return Frame { pixels: cur.pixels.clone(), width: cur.width, height: cur.height, x: cur.x, y: cur.y, opacity: cur.opacity };
+        return Frame { pixels: cur.pixels.clone(), width: cur.width, height: cur.height, x: cur.x, y: cur.y, opacity: cur.opacity, anchor: cur.anchor };
     }
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     accumulate(&mut pixels, width, height, (left, top), prev, 1.0 - t);
     accumulate(&mut pixels, width, height, (left, top), cur, t);
-    Frame { pixels, width, height, x: left, y: top, opacity: cur.opacity }
+    Frame { pixels, width, height, x: left, y: top, opacity: cur.opacity, anchor: cur.anchor }
 }
 
 /// 把 src 按屏幕坐标对齐到画布原点 origin，累加 weight 份
@@ -408,8 +411,18 @@ pub fn show(
         dump_bmp(std::path::Path::new(&path), &rendered.pixels, rendered.width, rendered.height);
     }
 
-    let (x, y) =
-        placement::place(caret, (rendered.width, rendered.height), dpi, policy, pos);
+    // 落点按 anchor 盒子算：给了 pos 就直接用（调用方已经按 anchor 算好），
+    // 否则先算出 anchor 的屏幕位置，再反推整张画布的左上路（圆点在外侧时不是 0）。
+    let (ax, ay, aw, ah) = rendered
+        .anchor
+        .unwrap_or((0, 0, rendered.width, rendered.height));
+    let (x, y) = match pos {
+        Some(p) => p,
+        None => {
+            let (hx, hy) = placement::place(caret, (aw, ah), dpi, policy, None);
+            (hx - ax, hy - ay)
+        }
+    };
     let frame = Frame {
         pixels: rendered.pixels,
         width: rendered.width,
@@ -417,6 +430,7 @@ pub fn show(
         x,
         y,
         opacity: skin::opacity255(style.opacity),
+        anchor: (ax, ay, aw, ah),
     };
     if let Some(play) = rendered.play {
         PLAY.with(|p| *p.borrow_mut() = Some(play));
@@ -495,9 +509,28 @@ fn cross_active() -> bool {
     ANIM.with(|a| matches!(a.borrow().as_ref(), Some(Anim::Cross { .. })))
 }
 
-/// 当前帧尺寸（只移动位置时复用，不重新排版）
+/// 当前帧尺寸（整张画布，只移动位置时复用）
 pub fn current_size() -> Option<(i32, i32)> {
     FRAME.with(|f| f.borrow().as_ref().map(|frame| (frame.width, frame.height)))
+}
+
+/// 当前帧「锚点盒子」的尺寸（落点要按它算；机器人是头，文字是整张画布）
+pub fn current_anchor_size() -> Option<(i32, i32)> {
+    FRAME.with(|f| {
+        f.borrow()
+            .as_ref()
+            .map(|frame| (frame.anchor.2, frame.anchor.3))
+    })
+}
+
+/// 锚点盒子相对画布左上角的偏移（整张画布时为 (0,0)）
+pub fn current_inset() -> (i32, i32) {
+    FRAME.with(|f| {
+        f.borrow()
+            .as_ref()
+            .map(|frame| (frame.anchor.0, frame.anchor.1))
+            .unwrap_or((0, 0))
+    })
 }
 
 /// 当前帧位置（只挪位置时用来判断目标是否真的变了）

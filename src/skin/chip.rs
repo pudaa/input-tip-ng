@@ -107,7 +107,7 @@ pub fn render(text: &str, bg: u32, style: &Style, dpi: u32) -> Option<Rendered> 
             }
         }
 
-        Some(Rendered { pixels, width: w_px, height: h_px, play: None })
+        Some(Rendered { pixels, width: w_px, height: h_px, play: None, anchor: None })
     })
     .flatten()
 }

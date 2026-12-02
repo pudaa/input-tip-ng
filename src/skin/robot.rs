@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT};
 
 use crate::paint;
 use crate::skin::{Rendered, Style};
@@ -336,42 +336,62 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
     let head = body;
     let vel = forced_vel().unwrap_or(vel);
     let scale = dpi as f32 / 96.0;
-    // 画布比头大一圈：点头时头会整体下移 ~9%，不留余量的话圆底会被窗口边界切平
-    // （实测踩过：nod 那格下缘是直边）。这圈余量同时当抗锯齿的透明边。
     let head_px = (style.robot_size * scale).round().max(8.0) as i32;
-    let pad = ((head_px as f32) * 0.09).round().max(1.0) as i32;
-    let side = head_px + pad * 2;
+    // 画布留量：AA 透明边 + 点头下移（9%）+ 速度拉伸（每侧最大 13%）。
+    // 不留够的话，快速甩动时被拉长的那一头会被窗口边界切成直边。
+    let margin = ((head_px as f32) * 0.26).round().max(4.0) as i32;
+    // 状态圆点挂在外侧右下方：留一道空隙，不贴着头
+    let gap = ((head_px as f32) * 0.10).round().max(2.0) as i32;
+    let dot_d = ((head_px as f32) * 0.26).round().max(4.0) as i32;
+    let head_cx = margin as f32 + head_px as f32 / 2.0;
+    let head_cy = head_cx;
+    // 45° 方向：头半径 + 空隙 + 圆点半径，再投影到 x/y
+    let diag = (head_px as f32 / 2.0 + gap as f32 + dot_d as f32 / 2.0) * 0.707_106_78;
+    let dot_cx = head_cx + diag;
+    let dot_cy = head_cy + diag;
+    let side = (dot_cx + dot_d as f32 / 2.0).ceil() as i32 + 2;
+    // 落点按头算；外侧圆点不参与定位，否则圆点大小一变头就跟着挪
+    let anchor = (margin, margin, head_px, head_px);
     let pose = current_pose();
     let eyes = eye_color(head);
     let shine = lighten(head, 0.16);
 
+    // 3× 超采样：D2D 的 DC 渲染目标（GDI 兼容）实测不做抗锯齿 —— 显式设了
+    // D2D1_ANTIALIAS_MODE_PER_PRIMITIVE 边缘仍是 0/255 硬跳变。与其换渲染后端，
+    // 不如按 3 倍尺寸画、再盒式降采样：无论后端支不支持 AA，边缘都是平滑的。
+    // 代价只有一次 123²×4 的拷贝与平均（每次重画 ≤60 次/秒），可以忽略。
+    const SS: i32 = 3;
+    let big = side * SS;
     paint::with_ctx(|ctx| -> Option<Rendered> {
-        let canvas = ctx.canvas(side, side, dpi)?;
-        let bounds = RECT { left: 0, top: 0, right: side, bottom: side };
+        let canvas = ctx.canvas(big, big, dpi * SS as u32)?;
+        let bounds = RECT { left: 0, top: 0, right: big, bottom: big };
         canvas.bind(&bounds)?;
         let bits = canvas.bits();
         let rt = canvas.target();
 
         // 头直径按配置值算（不受画布留白影响），这样改 robot_size 就是改脸的大小
-        let dip = side as f32 / scale;
         let d = head_px as f32 / scale;
-        let cx = dip / 2.0;
-        let cy = dip / 2.0 + pose.drop * d;
+        let cx = head_cx / scale;
+        let cy = head_cy / scale + pose.drop * d;
 
         // 速度拉伸：沿**实际运动方向**拉长（斜向也对），不是只认横 / 竖。
         // 做法是沿速度方向叠三层椭圆，合成一个被拉长的胶囊轮廓 —— 27px 的尺寸下
         // 再旋转椭圆既看不出差别、还会让抗锯齿变脏；叠层在小尺寸下反而更干净。
         let speed = (vel.0 * vel.0 + vel.1 * vel.1).sqrt();
-        let s = (speed / 2600.0).clamp(0.0, 1.0);
+        let s = (speed / 2000.0).clamp(0.0, 1.0);
         let (ux, uy) = if speed > 1.0 { (vel.0 / speed, vel.1 / speed) } else { (0.0, 0.0) };
-        // 每侧最多 8% 头径的位移（总长 +16%）；垂直方向略收一点，体积感不塌
-        let off = (d * 0.5) * s * 0.16;
-        let narrow = 1.0 - s * 0.05;
+        // 每侧最多 13% 头径（总长 +26%）；垂直方向略收，体积感不塌。
+        // 2000px/s 就到顶：弹簧甩动时很容易超过这个速度，再高只会更糊。
+        let off = (d * 0.5) * s * 0.26;
+        let narrow = 1.0 - s * 0.07;
         // 假 3D：转头时头沿转轴方向压扁（正圆 → 窄一点的椭圆），低头时竖向压扁
         let rx = (d / 2.0) * (1.0 - 0.10 * pose.yaw.abs()) * narrow;
         let ry = (d / 2.0) * (1.0 - 0.06 * pose.squash) * (1.0 - 0.03 * pose.pitch.abs()) * narrow;
 
         unsafe {
+            // DC 渲染目标默认是**不做抗锯齿**的（GDI 兼容那一套），
+            // 不显式打开的话圆边就是硬阶梯 —— 这就是「外缘锯齿明显」的根因。
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             rt.BeginDraw();
             rt.Clear(Some(&paint::color(0, 0.0)));
             // 椭圆用「圆角拉到一半的矩形」画：windows 0.62 里 D2D1_ELLIPSE 的点是
@@ -416,11 +436,11 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
                 }
             }
             // 状态圆点：输入法状态只由这颗小点表达（本体永远是同一个颜色）。
-            // 贴在右下角、落在头内，不额外占画布，也不会被窗口边界裁掉。
+            // 挂在**头外侧**右下方，留一道空隙；落点按头算，所以它不会推着头走。
             if let Ok(dot_brush) = rt.CreateSolidColorBrush(&paint::color(ink, 1.0), None) {
-                let dr = (0.100 * d * narrow).max(1.2);
-                let dx = cx + 0.300 * d * narrow;
-                let dy = cy + 0.300 * d * narrow;
+                let dr = (dot_d as f32 / scale / 2.0).max(1.2);
+                let dx = dot_cx / scale;
+                let dy = dot_cy / scale;
                 rt.FillRoundedRectangle(&ellipse(dx, dy, dr, dr), &dot_brush);
             }
             if let Err(e) = rt.EndDraw(None, None) {
@@ -428,13 +448,38 @@ pub fn render(ink: u32, body: u32, vel: (f32, f32), style: &Style, dpi: u32) -> 
             }
         }
 
+        // 先把 3× 像素拷出来，再按 3×3 盒式平均成目标尺寸。
+        // D2D 输出是预乘 alpha，四个通道各自平均就是正确的预乘混合。
         let mut pixels = vec![0u8; (side * side * 4) as usize];
         if !bits.is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), pixels.len());
+            let src_len = (big * big * 4) as usize;
+            let src = unsafe { std::slice::from_raw_parts(bits as *const u8, src_len) };
+            let n = (SS * SS) as u32;
+            for y in 0..side {
+                for x in 0..side {
+                    let mut acc = [0u32; 4];
+                    for sy in 0..SS {
+                        for sx in 0..SS {
+                            let si = (((y * SS + sy) * big + x * SS + sx) * 4) as usize;
+                            for c in 0..4 {
+                                acc[c] += src[si + c] as u32;
+                            }
+                        }
+                    }
+                    let di = ((y * side + x) * 4) as usize;
+                    for c in 0..4 {
+                        pixels[di + c] = (acc[c] / n) as u8;
+                    }
+                }
             }
         }
-        Some(Rendered { pixels, width: side, height: side, play: None })
+        Some(Rendered {
+            pixels,
+            width: side,
+            height: side,
+            play: None,
+            anchor: Some(anchor),
+        })
     })
     .flatten()
 }

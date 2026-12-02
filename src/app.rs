@@ -618,7 +618,9 @@ fn tick_inner() {
     // ---- 落点：先算理想位置，再交给当前皮肤自己的推进器 ----
     // 文字牌/圆点是 Snap（立刻到位），机器人是 Spring（有惯性，会被甩出去再拉回）。
     // 推进必须**每拍**都跑：只在 changed 里推进的话，指针一停，弹簧走到半路就冻住了。
-    let size_now = present::current_size();
+    // 落点按「锚点盒子」算：机器人把状态圆点画在头外侧，画布比头大，
+    // 用画布尺寸去摆会让头偏离光标。文字/圆点仍是整张画布，行为不变。
+    let size_now = present::current_anchor_size();
     let dpi_raw = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(fg) };
     let dpi = if dpi_raw == 0 { 96 } else { dpi_raw };
     let policy = placement::Policy {
@@ -681,6 +683,9 @@ fn tick_inner() {
         }
         (None, _) => None,
     };
+    // motion 算的是「锚点该在哪」；窗口坐标要减掉锚点相对画布的偏移
+    let inset = present::current_inset();
+    let win_pos = pos_now.map(|(x, y)| (x - inset.0, y - inset.1));
     let mut painted = false;
 
     let changed = state_changed || moved || robot_frame;
@@ -801,7 +806,7 @@ fn tick_inner() {
             }
             let t_show = Instant::now();
             let shown =
-                present::show(hwnd_of(rt), &face, &style, &caret_rect, dpi, &policy, pos_now);
+                present::show(hwnd_of(rt), &face, &style, &caret_rect, dpi, &policy, win_pos);
             add_cost(&PAINT_COST, t_show.elapsed().as_secs_f32() * 1000.0);
             rt.pose_at = Some(now);
             painted = true;
@@ -848,7 +853,7 @@ fn tick_inner() {
     // 只挪位置：复用像素，SetWindowPos 让 DWM 搬已有表面（约 1.4ms，比重画便宜一个量级）。
     // 放在 changed 分支之外：指针停下后弹簧还在往回走，那些拍没有 changed，但位置要继续动。
     if !painted && rt.last_show.is_some() {
-        if let (Some((x, y)), Some((cx, cy))) = (pos_now, present::current_pos()) {
+        if let (Some((x, y)), Some((cx, cy))) = (win_pos, present::current_pos()) {
             if (x, y) != (cx, cy) {
                 let t = Instant::now();
                 present::move_to(hwnd_of(rt), x, y);
