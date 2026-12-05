@@ -1,50 +1,25 @@
-//! 配置：%LOCALAPPDATA%\input-tip-ng\config.ini
+//! `DEFAULT_ENTRIES` 与 `AppConfig` 的全部生效值解析。
 //!
-//! 为什么继续用 INI：
-//! 1. 与旧版 config.ini 形态一致，迁移成本最低，也可以直接手改；
-//! 2. 无需 serde/TOML 依赖，保持零第三方依赖、可离线构建；
-//! 3. 解析时保留未知键，迁移旧配置不会丢信息。
+//! `DEFAULT_ENTRIES` 是默认值的**唯一来源**：键、默认值、顺序都决定首次生成的
+//! config.ini 长什么样，改顺序会让所有人的文件 diff 全红，别动。
 //!
-//! 默认值直接采用老大本机在用的那套（文字牌 + 24 条白名单），
-//! 首次运行即接近旧版观感，不需要先跑迁移。
+//! 生效值优先级：用户显式写的全局配置 > 皮肤包 > 默认值，见 `AppConfig::value`。
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::state::InputState;
 
-/// 内置的默认注入名单：这些程序自绘光标，只有 TSF 那条路能拿到真插入点。
-///
-/// **放在代码里，不放进 config.ini**。原因见交接文档 7.2：默认值只补「缺失的键」，
-/// 往默认列表里加一项对已存在的配置永远无效 —— `QQ.exe` 就是这么被漏掉的。
-/// 现在判定是「内置 ∪ 用户追加 − 排除」，以后在这里加一项，所有老配置立刻跟上。
-///
-/// 想去掉其中某一项，用 `[inject] exes_exclude`；从 config.ini 的 `exes` 里删是没用的
-/// （那条现在只表示「额外还要注入的」）。
-pub const BUILTIN_INJECT_EXES: &[&str] = &[
-    "chrome.exe",
-    "msedge.exe",
-    "Code.exe",
-    "Cursor.exe",
-    "Typora.exe",
-    "WorkBuddy.exe",
-    // 新版本改名成 WorkBuddy-app.exe（12-01 实测前台就是它，旧名字那条收不到）
-    "WorkBuddy-app.exe",
-    "DSH-Web.exe",
-    "Weixin.exe",
-    "WeChat.exe",
-    "QQ.exe",
-    "DingTalk.exe",
-    "Feishu.exe",
-    "Notion.exe",
-    "Obsidian.exe",
-    "Slack.exe",
-    "Teams.exe",
-];
+use super::config_path;
+use super::ini::{default_ini, Ini};
+use super::inject::InjectRules;
+use super::parse_color;
+use super::skin::{find_image_in, find_skin, SkinPack};
+use super::theme::{Align, Anchor, FollowMode, Look, Renderer, SymbolTheme};
 
 /// 默认配置项（唯一来源）：首次运行时写入，之后只补齐缺失键
-const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
+pub(super) const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     ("app", "language", "zh-CN"),
     ("app", "poll_interval_ms", "20"),
     // 动画（跟随/淡入淡出/切换）期间的节拍：6ms ≈ 165Hz。调大省电，调小更跟手
@@ -125,7 +100,7 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     // 坐标推算：Chromium/Electron 只给文本不给矩形时，用「光标前文本 + 字体」算位置。
     // 拿不到光标前文本（富文本编辑器）就自动放弃，退回鼠标
     ("caret", "estimate", "true"),
-    // 注入式光标读取：默认关闭（需要签名后才建议开）
+    // 注入式光标读取：默认开启（内置名单见 config::BUILTIN_INJECT_EXES）；不需要就设成 false
     ("inject", "enabled", "true"),
     // 额外要注入的应用（内置名单在代码里，见 BUILTIN_INJECT_EXES）。
     // 单个 `*` 表示「所有程序都注入」；留空表示只用内置名单。
@@ -133,433 +108,6 @@ const DEFAULT_ENTRIES: &[(&str, &str, &str)] = &[
     // 排除：命中这里的进程一律不注入，优先级高于内置名单与 exes
     ("inject", "exes_exclude", ""),
 ];
-
-#[derive(Debug, Clone, Default)]
-pub struct Section {
-    pub name: String,
-    pub entries: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Ini {
-    sections: Vec<Section>,
-}
-
-impl Ini {
-    pub fn parse(text: &str) -> Self {
-        let mut ini = Ini::default();
-        let mut current: Option<usize> = None;
-
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                let name = line[1..line.len() - 1].trim().to_string();
-                ini.sections.push(Section { name, entries: Vec::new() });
-                current = Some(ini.sections.len() - 1);
-                continue;
-            }
-            let Some(idx) = current else { continue };
-            let Some((k, v)) = line.split_once('=') else { continue };
-            ini.sections[idx].entries.push((k.trim().to_string(), unquote(v.trim())));
-        }
-        ini
-    }
-
-    pub fn render(&self) -> String {
-        let mut out = String::new();
-        for (i, s) in self.sections.iter().enumerate() {
-            if i > 0 {
-                out.push('\n');
-            }
-            out.push('[');
-            out.push_str(&s.name);
-            out.push_str("]\n");
-            for (k, v) in &s.entries {
-                out.push_str(k);
-                out.push('=');
-                out.push_str(v);
-                out.push('\n');
-            }
-        }
-        out
-    }
-
-    pub fn sections(&self) -> &[Section] {
-        &self.sections
-    }
-
-    pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        self.sections
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(section))
-            .and_then(|s| {
-                s.entries
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                    .map(|(_, v)| v.as_str())
-            })
-    }
-
-    pub fn set(&mut self, section: &str, key: &str, value: &str) {
-        if let Some(s) = self.sections.iter_mut().find(|s| s.name.eq_ignore_ascii_case(section)) {
-            if let Some(entry) = s.entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                entry.1 = value.to_string();
-            } else {
-                s.entries.push((key.to_string(), value.to_string()));
-            }
-            return;
-        }
-        self.sections.push(Section {
-            name: section.to_string(),
-            entries: vec![(key.to_string(), value.to_string())],
-        });
-    }
-}
-
-fn unquote(v: &str) -> String {
-    let b = v.as_bytes();
-    if b.len() >= 2 && b[0] == b'"' && b[b.len() - 1] == b'"' {
-        v[1..v.len() - 1].to_string()
-    } else {
-        v.to_string()
-    }
-}
-
-fn default_ini() -> Ini {
-    let mut ini = Ini::default();
-    for (section, key, value) in DEFAULT_ENTRIES {
-        ini.set(section, key, value);
-    }
-    ini
-}
-
-/// 配置文件位置。默认在数据目录里；`ITNG_CONFIG` 可以指到别处 ——
-/// 像素基线（--baseline）用它挂一份固定的 fixture，免得「今天调了字号」
-/// 把回归网弄红，也让皮肤包的独立配置有地方落。
-fn config_path() -> PathBuf {
-    match std::env::var_os("ITNG_CONFIG") {
-        Some(v) if !v.is_empty() => PathBuf::from(v),
-        _ => crate::log::root_dir().join("config.ini"),
-    }
-}
-
-pub fn parse_color(v: &str) -> Option<u32> {
-    let s = v.trim();
-    let s = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    u32::from_str_radix(s, 16).ok()
-}
-
-/// 提示牌跟随谁：文本光标 / 鼠标右下角 / 有真光标跟光标、否则跟鼠标
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FollowMode {
-    Caret,
-    Mouse,
-    Auto,
-}
-
-/// 提示牌相对光标的落点
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Anchor {
-    /// 光标右缘、垂直居中（现状）
-    Right,
-    /// 光标正下方居中
-    Below,
-    /// 光标正上方居中
-    Above,
-    /// 光标左缘
-    Left,
-}
-
-impl Anchor {
-    pub fn parse(v: &str) -> Anchor {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "below" | "bottom" => Anchor::Below,
-            "above" | "top" => Anchor::Above,
-            "left" => Anchor::Left,
-            _ => Anchor::Right,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Anchor::Right => "right",
-            Anchor::Below => "below",
-            Anchor::Above => "above",
-            Anchor::Left => "left",
-        }
-    }
-}
-
-/// below / above 时，图标沿水平轴怎么对齐光标。
-///
-/// 为什么需要它：拿到的 caret 矩形常常是「字符格」而不是细插入点（汉字 11 磅约有
-/// 11~15px 宽），按格居中会偏 5~7px，而这个偏移随字号变。选 `left` 就贴插入点，
-/// 与字号无关。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Align {
-    Center,
-    Left,
-    Right,
-}
-
-impl Align {
-    pub fn parse(v: &str) -> Align {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "left" => Align::Left,
-            "right" => Align::Right,
-            _ => Align::Center,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Align::Center => "center",
-            Align::Left => "left",
-            Align::Right => "right",
-        }
-    }
-}
-
-/// 内容渲染器：决定像素是怎么来的。加一种形态就在 skin 里加一个实现。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Renderer {
-    /// 圆角块 + 文字
-    Chip,
-    /// 纯色圆点（圆角拉满）
-    Dot,
-    /// 用户素材（PNG / GIF）
-    Image,
-    /// 矢量机器人（表情状态机）
-    Robot,
-}
-
-#[derive(Debug, Clone)]
-pub struct SymbolTheme {
-    pub enabled: bool,
-    pub font: String,
-    pub size: f32,
-    pub weight: i32,
-    pub opacity: u8,
-    pub offset_x: i32,
-    pub offset_y: i32,
-    pub follow: FollowMode,
-    pub mouse_offset_x: i32,
-    pub mouse_offset_y: i32,
-    /// 抖动死区（物理像素）：指针偏离已认下的目标点超过它才更新
-    pub jitter_px: i32,
-    /// 停留时长（毫秒）；-1 = 永不渐隐
-    pub hide_delay_ms: i64,
-    pub corner: f32,
-    pub fg: u32,
-    /// 状态切换的过渡时长（毫秒），0 = 立即切换
-    pub switch_ms: u32,
-    /// 图片模式的边长（DIP）
-    pub image_size: f32,
-    /// 图片目录：按状态名找素材
-    pub image_dir: Option<String>,
-    /// 落点
-    pub anchor: Anchor,
-    /// below / above / left 的间距（DIP，可用半像素）
-    pub anchor_gap: f32,
-    /// 另一根轴上的微调（DIP，可用半像素）
-    pub anchor_shift: f32,
-    /// below / above 的水平对齐
-    pub anchor_align: Align,
-    /// 圆点直径（DIP）
-    pub dot_size: f32,
-    /// 机器人边长（DIP）。眼睛按边长的比例画，所以这个值就是「脸有多大」
-    pub robot_size: f32,
-    /// 机器人本体颜色（不随输入法状态变；状态只由右下角的小圆点表达）
-    pub robot_body: u32,
-    /// 是否做淡入淡出与交叉淡化
-    pub animate: bool,
-    /// 内容来源的原始值：text / dot / image / 皮肤包目录名
-    pub skin: String,
-}
-
-/// 一个状态要显示的内容。文字与图片走同一套呈现管线（淡入淡出/交叉淡化/定位），
-/// 只在「取像素」这一步分叉 —— 以后要加别的素材类型，往这里加一个变体即可。
-#[derive(Debug, Clone, PartialEq)]
-pub enum Look {
-    Text { text: String, bg: u32 },
-    Image { path: String },
-    /// 纯色圆点：只留配色，不留字
-    Dot { bg: u32 },
-    /// 矢量机器人：`ink` 是状态色（右下角小圆点），`body` 是本体色
-    Robot { ink: u32, body: u32 },
-}
-
-/// 一个用户皮肤包：`<skins>/<目录名>/` 下有 `skin.ini`（可选素材）。
-///
-/// 注册方式就是「放一个目录」：不需要 DLL、不需要改代码。
-#[derive(Debug, Clone)]
-pub struct SkinPack {
-    /// 目录名，也是写进 `[symbol] skin=` 的值
-    pub id: String,
-    /// 给人看的名字，来自 `[skin] name`
-    pub name: String,
-    pub dir: PathBuf,
-    ini: Ini,
-}
-
-impl SkinPack {
-    pub fn renderer_name(&self) -> Option<&str> {
-        self.ini.get("skin", "renderer")
-    }
-}
-
-/// 皮肤包目录：配置文件旁边的 `skins/`。
-///
-/// 放在数据目录而不是 exe 旁边，是为了守住「数据只写 %LOCALAPPDATA%」这条；
-/// 同时 `ITNG_CONFIG` 指到别处时，皮肤也跟着指过去 —— 基线测试就靠这个隔离。
-pub fn skins_root() -> PathBuf {
-    config_path()
-        .parent()
-        .map(|d| d.join("skins"))
-        .unwrap_or_else(|| PathBuf::from("skins"))
-}
-
-/// 扫一遍皮肤目录（没有就返回空；出错不报，皮肤是可选功能）
-pub fn list_skins() -> Vec<SkinPack> {
-    let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(skins_root()) else {
-        return out;
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(dir.join("skin.ini")) else {
-            continue;
-        };
-        let id = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let ini = Ini::parse(&text);
-        let name = ini.get("skin", "name").unwrap_or(&id).trim().to_string();
-        out.push(SkinPack { id, name, dir, ini });
-    }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
-}
-
-pub fn find_skin(name: &str) -> Option<SkinPack> {
-    list_skins().into_iter().find(|p| p.id.eq_ignore_ascii_case(name.trim()))
-}
-
-/// 在目录里按状态名找素材（CN → cn.png / CN.png / cn.gif …）
-fn find_image_in(dir: &Path, state: InputState) -> Option<String> {
-    let key = state.key();
-    for name in [key.to_ascii_lowercase(), key.to_string()] {
-        for ext in ["png", "gif", "ico", "jpg", "webp"] {
-            for e in [ext.to_string(), ext.to_ascii_uppercase()] {
-                let path = dir.join(format!("{name}.{e}"));
-                if path.is_file() {
-                    return Some(path.display().to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 注入判定的结果：既回答「允不允许」，也回答「凭什么」。
-///
-/// 排障时要能直接看出「为什么这个程序没有 src=inject」。QQ 那次就是全靠猜，
-/// 翻日志才发现是名单里没它 —— 以后 --probe 会直接打印这一行。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InjectVerdict {
-    /// [inject] enabled=false
-    Disabled,
-    /// 命中 exes_exclude
-    Excluded,
-    /// 内置名单（BUILTIN_INJECT_EXES）
-    Builtin,
-    /// 用户追加（[inject] exes）
-    Custom,
-    /// exes 里写了 *
-    AllowAll,
-    /// 哪一份都没列
-    NotListed,
-}
-
-impl InjectVerdict {
-    pub fn allowed(self) -> bool {
-        matches!(self, Self::Builtin | Self::Custom | Self::AllowAll)
-    }
-
-    /// 中文短语，直接进日志与终端
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Disabled => "开关关闭",
-            Self::Excluded => "在排除名单里",
-            Self::Builtin => "内置名单",
-            Self::Custom => "自定名单",
-            Self::AllowAll => "全部（exes=*）",
-            Self::NotListed => "未列入",
-        }
-    }
-}
-
-/// 注入白名单的快照：每 2 秒从磁盘重读一次（inject::cached_switch），
-/// 这里只做一次解析，判定本身不碰磁盘。
-#[derive(Debug, Clone, Default)]
-pub struct InjectRules {
-    enabled: bool,
-    /// 用户额外追加的进程
-    extra: Vec<String>,
-    /// 排除的进程，优先级最高
-    exclude: Vec<String>,
-    /// exes 里写了单个 `*`
-    allow_all: bool,
-}
-
-impl InjectRules {
-    pub fn verdict(&self, proc_name: &str) -> InjectVerdict {
-        if !self.enabled {
-            return InjectVerdict::Disabled;
-        }
-        let hit = |list: &[String]| list.iter().any(|e| e.eq_ignore_ascii_case(proc_name));
-        if hit(&self.exclude) {
-            return InjectVerdict::Excluded;
-        }
-        if hit(&self.extra) {
-            return InjectVerdict::Custom;
-        }
-        if self.allow_all {
-            return InjectVerdict::AllowAll;
-        }
-        if BUILTIN_INJECT_EXES.iter().any(|e| e.eq_ignore_ascii_case(proc_name)) {
-            return InjectVerdict::Builtin;
-        }
-        InjectVerdict::NotListed
-    }
-
-    /// 允许注入的进程总表（内置 ∪ 追加 − 排除），给 --probe / 日志看
-    pub fn allowed_list(&self) -> Vec<String> {
-        let mut out: Vec<String> = BUILTIN_INJECT_EXES.iter().map(|s| s.to_string()).collect();
-        for e in &self.extra {
-            if !out.iter().any(|x| x.eq_ignore_ascii_case(e)) {
-                out.push(e.clone());
-            }
-        }
-        out.retain(|e| !self.exclude.iter().any(|x| x.eq_ignore_ascii_case(e)));
-        out
-    }
-
-    pub fn allow_all(&self) -> bool {
-        self.allow_all
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -864,25 +412,15 @@ impl AppConfig {
     /// （`QQ.exe` 漏注入就是这么来的）。内置那份搬到代码里（BUILTIN_INJECT_EXES），
     /// 判定改成并集，加一项立刻对所有配置生效。
     pub fn inject_rules(&self) -> InjectRules {
-        let list = |key: &str| -> Vec<String> {
-            self.ini
-                .get("inject", key)
-                .map(|v| {
-                    v.split(',')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
+        let list = |key: &str| -> Vec<String> { self.list("inject", key) };
         let extra = list("exes");
         let allow_all = extra.iter().any(|e| e == "*");
-        InjectRules {
-            enabled: self.inject_enabled(),
-            extra: if allow_all { Vec::new() } else { extra },
-            exclude: list("exes_exclude"),
+        InjectRules::new(
+            self.inject_enabled(),
+            if allow_all { Vec::new() } else { extra },
+            list("exes_exclude"),
             allow_all,
-        }
+        )
     }
 
     pub fn inject_enabled(&self) -> bool {
@@ -893,28 +431,83 @@ impl AppConfig {
     }
 
     /// 黑名单：列进来的进程不显示
+    /// 黑名单：列进来的进程不显示
     pub fn rules_hide(&self) -> Vec<String> {
-        self.ini
-            .get("rules", "hide")
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.list("rules", "hide")
     }
 
     /// 白名单（兼容旧配置）：非空时只有列出的进程显示
+    /// 白名单（兼容旧配置）：非空时只有列出的进程显示
     pub fn rules_show(&self) -> Vec<String> {
-        self.ini
-            .get("rules", "show")
-            .map(|v| {
-                v.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.list("rules", "show")
     }
+    /// 读一个「逗号分隔的列表」键（进程名等）。
+    ///
+    /// 口径与 `rules_hide()` / `rules_show()` 一致：按 `,` 切、裁空白、丢空项，
+    /// 保留大小写 —— 判定时忽略大小写，但显示与写回要保留用户输入的样子。
+    pub fn list(&self, section: &str, key: &str) -> Vec<String> {
+        self.ini.get(section, key).map(split_list).unwrap_or_default()
+    }
+
+    /// 写一个「逗号分隔的列表」键：裁空白、丢空项、忽略大小写去重、按字母序排序。
+    ///
+    /// 排序是为了让 config.ini 稳定：同一批进程名无论以什么顺序加进来，写出来都是
+    /// 同一行，手改和 diff 都省事。只改内存里的 ini，落盘仍由 `save()` 负责。
+    ///
+    /// 写进去的键同时记为「用户显式写过」：否则 `effective()` 会拿皮肤包的值压过它，
+    /// 设置页刚改完再读一遍看起来没变。列表键目前没人走 `value()`，这条是为了以后不踩。
+    pub fn set_list(&mut self, section: &str, key: &str, items: &[String]) {
+        let joined = normalize_list(items).join(",");
+        self.ini.set(section, key, &joined);
+        self.explicit.insert((section.to_ascii_lowercase(), key.to_ascii_lowercase()));
+    }
+
+    /// 写黑名单（列进来的进程不显示）
+    pub fn set_rules_hide(&mut self, items: &[String]) {
+        self.set_list("rules", "hide", items);
+    }
+
+    /// 写白名单（兼容旧配置：非空时只有列出的进程显示）
+    pub fn set_rules_show(&mut self, items: &[String]) {
+        self.set_list("rules", "show", items);
+    }
+
+    /// 写「额外要注入的进程」（内置名单在代码里，见 `BUILTIN_INJECT_EXES`）
+    pub fn set_inject_exes(&mut self, items: &[String]) {
+        self.set_list("inject", "exes", items);
+    }
+
+    /// 写注入排除名单（优先级最高）
+    pub fn set_inject_exclude(&mut self, items: &[String]) {
+        self.set_list("inject", "exes_exclude", items);
+    }
+}
+
+/// 把一个「逗号分隔的列表」值切成项：裁空白、丢空项
+fn split_list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 写回前的规范化：裁空白、丢空项、忽略大小写去重（保留首次出现的写法）、按字母序排序
+fn normalize_list(items: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if out.iter().any(|e| e.eq_ignore_ascii_case(item)) {
+            continue;
+        }
+        out.push(item.to_string());
+    }
+    out.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    out
 }

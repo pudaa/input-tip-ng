@@ -578,6 +578,50 @@ skin 注册表与 `[symbol] skin=` 之外的皮肤包。Signal 里 Event 一类�
 2. 代码签名（减少 SmartScreen / 杀软误报）。
 3. 开源仓库、Issue 模板、发布流程。
 
+### 第二十六轮（2026-12-04）：代码解耦 + 设置页重写
+
+**触发**：老大指出单文件过长、功能耦合，以及设置页的一系列硬伤（鼠标常驻"加载"、
+不能滚动、只有滑块和开关两种填入方式、白/黑名单等配置项根本没法在界面上配、皮肤无法自主添加）。
+
+**实测确认的两个根因**（`.tmp/probe-settings.ps1`，不是推测）：
+
+1. `GetClassLongPtr(hwnd, GCLP_HCURSOR)` 为 `0x0` —— 窗口类没设光标。指针进入设置窗口后
+   `GetCursor()` 返回 `0x10007`（IDC_WAIT），也就是"鼠标长时间处于加载状态"的真身。
+2. 整窗重绘单次 2ms、连做 20 次均值 **9.25ms**：每帧都在 `CreateDCRenderTarget` 与
+   `CreateTextFormat`；且 `WM_MOUSEMOVE` 每次都 `AppConfig::save()` 写盘。
+
+**代码解耦**（行为零变化，逐步 `cargo check`）：
+
+| 原文件 | 行数 | 拆成 |
+| --- | --- | --- |
+| `src/app.rs` | 1386 | `app/{mod,tick,decide,commit,events,reload,watchdog}.rs`（`tick_inner` 657 行按职责切开） |
+| `src/main.rs` | 927 | `cli/{mod,run,diag,preview,skins,inject_cmd,autostart_cmd}.rs`（main.rs 只剩 44 行） |
+| `src/config.rs` | 920 | `config/{mod,ini,theme,skin,inject,rules}.rs`（公开路径全部 `pub use` 保住） |
+
+`config` 新增列表读写：`list(section,key)` / `set_list(...)` / `set_rules_hide` 等
+（裁空白、去空、忽略大小写去重、字母序），给设置页的名单编辑器用。
+
+**设置页重写**（`src/ui/` 整目录替换，`view.rs` 删除）：
+
+- 固定 960×640 DIP、`WM_NCCALCSIZE` 返回 0 让客户区铺满，标题栏自绘；DWM 圆角 + 去描边。
+- 类光标 `hCursor = IDC_ARROW`，并接管 `WM_SETCURSOR` 按命中项切箭头/手型/文本/左右箭头。
+- 渲染目标按 DPI 建一次、文字格式/画刷/图标几何全缓存；布局算一次给绘制与命中共用。
+- 内容区可滚动（滚轮 + 细滚动条 + 自动钳制）。
+- 文本输入用原生 EDIT 子窗口（IME/选区/剪贴板交给系统），父窗口只管外观。
+- 配置写入防抖 300ms，拖滑块不再逐次落盘。
+- 自启安装/卸载放工作线程，完成后 `PostMessage(WM_APP+1)` 回投，不卡 UI。
+- 图标：Lucide（ISC）路径数据内嵌 `ui/icon_data.rs`，`ui/icons.rs` 展平成折线，
+  `gfx` 建 `ID2D1PathGeometry` 描边绘制；不使用 Emoji。
+- 配色单源 `ui/theme.rs`：灰阶层次 + 一个低饱和石墨蓝 `0x475569`，危险色 `0xB42318`。
+- 页面：常规 / 外观 / 状态 / 跟随 / 规则 / 皮肤 / 关于。规则页可编辑
+  `[rules] show|hide` 与 `[inject] exes|exes_exclude`，名单从"正在运行的窗口程序"里挑。
+
+**新增依赖**：`windows-numerics`（0.3.1）。它是 `windows` 的传递依赖，显式声明只为拿到
+`Vector2` / `Matrix3x2` 给 D2D 路径几何用 —— 不新增任何已编译代码，产物体积不变。
+
+**未做（明确留给下一轮）**：皮肤"自主添加"（老大本轮决定暂不做）；名单的手输输入框
+（当前从运行进程挑选，手改 config.ini 仍可）；`[switch] hotkey` 状态切换热键。
+
 ## 4. 自启验收矩阵（2026-11-24 实测）
 
 | # | 场景 | 期望 | 结果 |

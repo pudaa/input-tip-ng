@@ -1,0 +1,283 @@
+//! 提交：把「判定」变成屏幕上的动作。
+//!
+//! 重画、挪窗口、淡入淡出、收起、动效推进都在这里。这里的函数会改 Runtime
+//! （已经画过什么、上一拍姿势、推进器状态），但每一拍要拿来用的输入全部由参数传进来
+//! —— 采样和判定在 `decide`，这里不再回头问系统。
+
+use std::time::Instant;
+
+use windows::Win32::Foundation::RECT;
+
+use super::{add_cost, hwnd_of, Runtime, MOVE_COST, PAINT_COST};
+use crate::config::Look;
+use crate::skin::{self, Face};
+use crate::{log, placement, present};
+
+// ---------------------------------------------------------------- 动效推进
+
+/// 推进机器人的钟：眨眼、点头的中间帧没有事件可依，得靠时间推进。
+///
+/// 只在姿势真的变了时说「要重画」，静止时不空转（不然 165Hz 白白烧 CPU）。
+/// 返回 true 时调用方要把节拍顶到高刷。
+pub(super) fn advance_robot() -> bool {
+    skin::robot::frame()
+}
+
+/// 这一拍的落点
+pub(super) struct Motion {
+    /// 锚点该在哪（motion 算出来的）
+    pub pos: Option<(i32, i32)>,
+    /// 窗口坐标（锚点位置减去锚点相对画布的偏移）
+    pub win: Option<(i32, i32)>,
+}
+
+/// 推进落点。
+///
+/// 文字牌/圆点是 Snap（立刻到位），机器人是 Spring（有惯性，会被甩出去再拉回）。
+/// 推进必须**每拍**都跑：只在换内容时推进的话，指针一停，弹簧走到半路就冻住了。
+pub(super) fn advance_motion(
+    rt: &mut Runtime,
+    state: crate::state::InputState,
+    use_mouse: bool,
+    desired: Option<(i32, i32)>,
+    now: Instant,
+) -> Motion {
+    // 换皮肤时换推进器：只有机器人有弹簧，其余立刻到位
+    let want_spring = rt
+        .styles
+        .iter()
+        .find(|(s, _)| *s == state)
+        .map(|(_, l)| matches!(l, Look::Robot { .. }))
+        .unwrap_or(false);
+    if want_spring != rt.motion_is_spring {
+        rt.motion_is_spring = want_spring;
+        rt.motion = if want_spring {
+            skin::robot::motion()
+        } else {
+            Box::new(crate::motion::Snap::new())
+        };
+        if let Some(d) = desired {
+            rt.motion.reset(d);
+        }
+    }
+
+    // 跟光标时用更硬的弹簧（打字要贴手）；跟鼠标保留甩动手感
+    rt.motion.set_caret(!use_mouse);
+    let dt = Instant::now()
+        .duration_since(rt.motion_at)
+        .as_secs_f32()
+        .clamp(0.001, 0.05);
+    rt.motion_at = now;
+    let pos_now = match (desired, rt.last_show.is_some()) {
+        (Some(d), true) => Some(rt.motion.step(d, dt)),
+        // 还没上过屏：直接落到位，别让牌子从屏幕别处飞进来
+        (Some(d), false) => {
+            rt.motion.reset(d);
+            Some(d)
+        }
+        (None, _) => None,
+    };
+    // motion 算的是「锚点该在哪」；窗口坐标要减掉锚点相对画布的偏移
+    let inset = present::current_inset();
+    let win_pos = pos_now.map(|(x, y)| (x - inset.0, y - inset.1));
+    Motion { pos: pos_now, win: win_pos }
+}
+
+// ---------------------------------------------------------------- 重画
+
+/// 画什么状态，只认「已经确认过的」那一个：单纯因为光标移动而重排时，
+/// 不该顺手把还没过防抖窗口的抖动状态画上去（Chromium 系程序的转换码会
+/// 几十毫秒地跳一下，跳一下换一次图标看起来就是闪）。
+/// 已经从屏幕上收起时按当前状态画 —— 反正还没露面，不存在跳变。
+pub(super) fn choose_look(
+    rt: &Runtime,
+    state: crate::state::InputState,
+    state_changed: bool,
+) -> (crate::state::InputState, Look) {
+    let draw_state = if state_changed || rt.last_show.is_none() {
+        state
+    } else {
+        rt.last_state.unwrap_or(state)
+    };
+    let look = rt
+        .styles
+        .iter()
+        .find(|(s, _)| *s == draw_state)
+        .map(|(_, l)| l.clone())
+        .unwrap_or(Look::Text { text: draw_state.key().to_string(), bg: 0x808080 });
+    (draw_state, look)
+}
+
+/// 这一拍要不要重画
+pub(super) struct PaintPlan {
+    /// 该重画了
+    pub due: bool,
+    /// 当前速度（px/s）：皮肤用它算形变
+    pub speed: f32,
+    /// 当前速度向量：方向也算形变
+    pub vel: (f32, f32),
+}
+
+/// 重画时机：一次 render + UpdateLayeredWindow 实测 9~10ms（perf 日志的「重画」均值）。
+/// 快速甩动时每拍都重画，6ms 节拍被拖成约 15ms（≈68 次/秒）—— 这就是
+/// 「快动时帧数明显变少」。挪位置只要 ~1.4ms，所以移动照常每拍走，
+/// 脸在快速运动时先不重画（人眼也看不清），慢下来再补一帧。
+pub(super) fn paint_plan(
+    rt: &Runtime,
+    now: Instant,
+    same_look: bool,
+    state_changed: bool,
+    size_known: bool,
+    robot_frame: bool,
+) -> PaintPlan {
+    let (vx, vy) = rt.motion.velocity();
+    let speed = (vx * vx + vy * vy).sqrt();
+    let pose_due = rt
+        .pose_at
+        .map(|t| now.duration_since(t).as_millis() >= 16)
+        .unwrap_or(true);
+    // 速度或**方向**变了都要重画：形变的方向来自速度向量，只看速度大小的话，
+    // 先向下再横着走会一直保持「竖条」。方向差用点积算，超过 ~14° 就补一帧。
+    let (pvx, pvy) = rt.paint_vel;
+    let pspeed = (pvx * pvx + pvy * pvy).sqrt();
+    let dir_due = speed > 120.0
+        && pspeed > 120.0
+        && ((vx * pvx + vy * pvy) / (speed * pspeed)).clamp(-1.0, 1.0) < 0.97;
+    let stretch_due = (speed - rt.paint_speed).abs() > 120.0
+        || (speed < 20.0 && rt.paint_speed >= 20.0)
+        || dir_due;
+    // 软件光栅一次只要 ~1.6ms，不必再像 D2D 时代那样「快速运动就完全不重画」；
+    // 只按 60Hz 限一下姿势重画，位置照旧每拍 SetWindowPos。
+    let due = !same_look
+        || state_changed
+        || rt.last_show.is_none()
+        || !size_known
+        || (robot_frame && pose_due)
+        || (stretch_due && pose_due);
+    PaintPlan { due, speed, vel: (vx, vy) }
+}
+
+/// 一次重画需要的全部输入（都是本拍已经算好的，重画不再回头采样）
+pub(super) struct PaintArgs<'a> {
+    pub look: &'a Look,
+    pub caret: &'a RECT,
+    pub dpi: u32,
+    pub policy: &'a placement::Policy,
+    /// 窗口坐标（锚点位置减掉锚点偏移）
+    pub win_pos: Option<(i32, i32)>,
+    pub use_mouse: bool,
+    pub robot_frame: bool,
+    pub same_look: bool,
+    pub state_changed: bool,
+    pub speed: f32,
+    pub vel: (f32, f32),
+    pub now: Instant,
+}
+
+/// 真正重画一次：画脸 → 上屏 → 记姿势与「已经画过的样子」。返回是否画了。
+pub(super) fn paint(rt: &mut Runtime, args: &PaintArgs) -> bool {
+    // 一次画到位：之前是「先按光标逻辑画在一处，再立刻 move_to 到鼠标右下角」，
+    // 那次重贴是全不透明的，正好盖掉淡入的中间帧 —— 这是慢速拖动闪烁的另一半原因。
+    let face = match args.look {
+        Look::Text { text, bg } => Face::Text { text, bg: *bg },
+        Look::Image { path } => Face::Image { path },
+        Look::Dot { bg } => Face::Dot { bg: *bg },
+        Look::Robot { ink, body } => Face::Robot {
+            ink: *ink,
+            body: *body,
+            vel: rt.motion.velocity(),
+        },
+    };
+    let style = skin::Style {
+        fg: rt.theme.fg,
+        font: &rt.theme.font,
+        size: rt.theme.size,
+        weight: rt.theme.weight,
+        opacity: rt.theme.opacity,
+        corner: rt.theme.corner,
+        image_size: rt.theme.image_size,
+        dot_size: rt.theme.dot_size,
+        robot_size: rt.theme.robot_size,
+    };
+    // 机器人每帧都在动，但外观没变：这次重画是姿势驱动的，直接替换就好。
+    // 走交叉淡化等于每 6ms 把新帧和上一帧按 90% 混一次，眼睛会发糊。
+    if args.robot_frame && args.same_look && !args.state_changed {
+        present::skip_next_cross();
+    }
+    let t_show = Instant::now();
+    let shown = present::show(
+        hwnd_of(rt),
+        &face,
+        &style,
+        args.caret,
+        args.dpi,
+        args.policy,
+        args.win_pos,
+    );
+    add_cost(&PAINT_COST, t_show.elapsed().as_secs_f32() * 1000.0);
+    rt.pose_at = Some(args.now);
+    rt.paint_speed = args.speed;
+    rt.paint_vel = args.vel;
+    if let Some((x, y, w, h)) = shown {
+        // 限流：跟手时每 6ms 一条会把日志写爆（每次写都要开文件，也拖慢呈现）。
+        // 500ms 一条足够诊断，状态切换这种关键帧照常记。
+        let due = rt
+            .show_log_at
+            .map(|t| args.now.duration_since(t).as_millis() >= 500)
+            .unwrap_or(true);
+        if due || args.state_changed {
+            rt.show_log_at = Some(args.now);
+            log::write(
+                "app",
+                "debug",
+                &format!(
+                    "文字牌显示于 ({x},{y}) {w}x{h}，caret=({},{}) src={}",
+                    args.caret.left,
+                    args.caret.top,
+                    if args.use_mouse { "mouse" } else { crate::caret::source() }
+                ),
+            );
+        }
+    }
+    rt.last_drawn = Some(args.look.clone());
+    true
+}
+
+/// 记下这一拍画的是什么、摆在哪。
+///
+/// 记下的必须是「画上去的那个」：否则把一次抖动记成新状态，等它抖回来时又会被当成
+/// 一次真变化，白重排一遍。
+pub(super) fn note_drawn(
+    rt: &mut Runtime,
+    state: crate::state::InputState,
+    caret: &RECT,
+    now: Instant,
+) {
+    rt.last_state = Some(state);
+    rt.last_caret = Some(*caret);
+    rt.last_show = Some(now);
+    rt.tween = None;
+}
+
+// ---------------------------------------------------------------- 挪窗口
+
+/// 只挪位置：复用像素，SetWindowPos 让 DWM 搬已有表面（约 1.4ms，比重画便宜一个量级）。
+///
+/// 要在「这一拍没重画」之后调：指针停下后弹簧还在往回走，那些拍不重画，但位置要继续动。
+pub(super) fn move_if_needed(rt: &mut Runtime, win_pos: Option<(i32, i32)>) {
+    if let (Some((x, y)), Some((cx, cy))) = (win_pos, present::current_pos()) {
+        if (x, y) != (cx, cy) {
+            let t = Instant::now();
+            present::move_to(hwnd_of(rt), x, y);
+            add_cost(&MOVE_COST, t.elapsed().as_secs_f32() * 1000.0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 收起
+
+/// 请求淡出：动画结束后由 symbol 内部真正隐藏
+pub(super) fn fade_out(rt: &mut Runtime) {
+    let _ = present::begin_hide(hwnd_of(rt));
+    rt.last_show = None;
+}

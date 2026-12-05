@@ -16,7 +16,13 @@ path = "src/main.rs"
 [dependencies]
 # 只依赖微软官方绑定，不引入 UI 框架与运行时：单文件、小体积、可离线构建
 windows-core = "0.62"
+# Direct2D 的路径几何方法（BeginFigure / AddLine / SetTransform）收的是
+# windows-numerics 的 Vector2 / Matrix3x2。这个 crate 本来就是 windows 的
+# 传递依赖，显式声明它不新增任何已编译代码，也不增加产物体积。
+windows-numerics = "0.3"
 windows = { version = "0.62", features = [
+    # 设置页的图标几何要用 Matrix3x2 / Vector2（位于 Foundation::Numerics）
+    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Com",
