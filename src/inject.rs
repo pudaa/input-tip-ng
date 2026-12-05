@@ -1,10 +1,10 @@
-//! 注入式光标读取（可选，默认关闭）。
+//! 注入式光标读取（默认开启）。
 //!
 //! 为什么需要它：Chromium/Electron/Qt 这类程序不通过公开 API 暴露文本光标，
 //! 旧版 InputTip 的做法是往目标进程注入 shellcode 直接调 GetCaretPos。
 //! 我们改成注入一个正规 DLL（hook/src/lib.rs）：只在里面读光标，不改任何状态。
 //!
-//! 默认关闭（配置 [inject] enabled=false），因为：
+//! 默认开启（`[inject] enabled` 默认 true；旧配置里显式写过 false 的保持关闭）。开关留着，因为：
 //! - 未签名的 DLL 注入容易被杀软误报；
 //! - 需要老大明确同意后才对指定程序启用。
 

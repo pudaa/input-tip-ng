@@ -2,16 +2,34 @@
 
 InputTip 的 Rust 重写版。沿用「读当前输入法状态 → 在光标旁给出提示 → 按窗口规则调度」的核心思路，换掉 AutoHotkey 技术栈，针对四个长期痛点重做：**开机自启不可靠、部分应用读不到中/英、设置界面粗糙、高 DPI 与图标渲染差**。
 
-> 当前处于 P0（骨架与自启）阶段，尚未包含状态识别与提示功能。路线与验收标准见 [PLAN.md](PLAN.md)。
+> 现在已经是日常可用的版本：状态识别、提示牌（文字 / 圆点 / 图片 / 机器人）、跟随、注入式光标、
+> 设置窗口、可靠自启都已完成；还没做的列在「当前状态」。路线与验收标准见 [PLAN.md](PLAN.md)。
 
 ## 外观预览
 
-文字牌的真实渲染结果（125% 缩放下 35×31 物理像素，下图放大 8 倍便于看清边缘与字形）：
+下面全部是渲染管线的**原始输出**：没有截图、没有放大、没有二次插值——文字牌与圆点按 192 DPI 出图，
+机器人按 96 DIP、125% 缩放出图；排版时只按显示宽度略作缩小，所以连边缘的抗锯齿都是干净的。
+为了看清边缘，这几张的尺寸比默认值大（44pt / 64 DIP / 96 DIP，默认 11pt / 10 / 22）。
+（机器人本体近黑，图里的浅灰底只是为了在深色主题下也看得见，不是程序画的东西。）
 
-![CN](docs/images/chip-cn.png) ![EN](docs/images/chip-en.png) ![CAPS](docs/images/chip-caps.png)
+复现：文字牌 / 圆点用 `ITNG_CONFIG=<fixture> input-tip-ng --baseline <目录>`（会按四档 DPI 落 BMP）；
+机器人用 `ITNG_PREVIEW_BG=F7F7F8 input-tip-ng --preview CN`，转头那一帧再加 `ITNG_ROBOT_LOOK=0.9,-0.15`。
+
+文字牌（`skin=text`，底色就是各状态的 `bg.<状态>`）：
+
+<img src="docs/images/chip-cn.png" width="88" alt="中文"> <img src="docs/images/chip-en.png" width="88" alt="英文"> <img src="docs/images/chip-caps.png" width="88" alt="大写锁定">
+
+圆点（`skin=dot`，配 `anchor=below` 时贴在光标正下方）与机器人（`skin=robot`，状态只由右下角
+那颗小圆点表达；右图是转过头去看指针的一帧）：
+
+<img src="docs/images/demo-dot.png" width="88" alt="圆点"> <img src="docs/images/demo-robot.png" width="88" alt="机器人待机"> <img src="docs/images/demo-robot-look.png" width="88" alt="机器人转头">
+
+机器人的六种内置表情（转头 / 眨眼 / 点头 / 思考，都是同一套软件光栅画的）：
+
+<img src="docs/images/robot-moods.png" width="640" alt="机器人六种表情">
 
 用 `input-tip-ng --preview CN` 可以在屏幕上预览一次，配色、字号、圆角都取自 config.ini；
-`--preview CN,EN` 会交替刷新，用来核对中英切换的过渡是否顺。
+`--preview CN,EN` 会交替刷新，用来核对中英切换的过渡是否顺；换成 `--preview CAPS` 就是下一张。
 
 ## 为什么重写而不是改旧版
 
@@ -26,19 +44,31 @@ InputTip 的 Rust 重写版。沿用「读当前输入法状态 → 在光标旁
 
 换成 Rust + 官方 windows 绑定后，自启、DPI、渲染、内存占用都能从机制上解决；唯一不能根治的是「跨进程读 TSF 中/英开关」——这是 Windows 公开 API 的限制，新旧版都只能靠多路探测 + 记忆弥补。
 
-## 当前进度（P0）
+## 当前状态
 
-- [x] 单文件 exe、零第三方运行时依赖（仅微软官方 windows crate）
-- [x] 数据目录改为 %LOCALAPPDATA%\input-tip-ng，绝不写 exe 旁边
-- [x] 单实例（Local 互斥体），重复启动直接退出且不报错
-- [x] 常驻进程骨架：隐藏窗口 + 消息循环 + 5 分钟心跳日志
-- [x] **开机自启**：计划任务（当前用户登录触发、普通权限、不弹 UAC）+ Run 键兜底
-- [x] 启动自检自愈：路径漂移、任务被外部禁用、残留双份登记都会自动修复并记日志
-- [x] 命令行自检：--check-autostart 输出结构化状态，退出码 0 = 健康
-- [x] P1（进行中）：状态识别（多路探测 + 按进程缓存）、caret 定位、光标旁文字牌（Direct2D + DirectWrite，逐像素 alpha、按真实 DPI 排版）、进程白名单、`--probe` / `--preview` 排障命令
-- [ ] P1 待办：托盘图标与菜单、旧 config.ini 迁移命令、在老大的日常应用里逐个验证位置与命中率
-- [ ] P2：托盘、设置窗口、按窗口规则、状态切换热键
-- [ ] P3：打包、签名、开源
+| 阶段 | 状态 | 交付 |
+| --- | --- | --- |
+| P0 骨架与自启 | 完成 | 单文件 exe、数据目录、单实例、常驻骨架、计划任务自启 + Run 兜底、启动自检自愈、结构化命令行、日志 |
+| P1 状态识别与提示 | 完成 | 多路状态探测、五级 caret 定位、四种皮肤、四向落点、弹簧跟随、进程名单、`--probe` / `--preview` |
+| P2 设置窗口与规则 | 完成 | 自绘设置窗口（7 页）、原生文本输入、名单可视化编辑、配置热加载 |
+| P3 打包签名开源 | 未开始 | — |
+
+已经能用的：
+
+- 单文件 exe，零第三方运行时依赖（仅微软官方 windows crate）
+- 数据只写 `%LOCALAPPDATA%\input-tip-ng\`：`config.ini`、`logs\`、释放出来的钩子 DLL
+- 开机自启：计划任务（登录触发、普通权限、不弹 UAC）优先，Run 键兜底；每次启动自检，漂移 / 禁用 / 双份登记自动修复
+- 提示牌四种形态（文字、圆点、图片、矢量机器人）、四向落点（右 / 下 / 上 / 左）、跟光标或跟鼠标
+- 注入式光标：x64 / x86 双份钩子内嵌在 exe 里，覆盖 Chromium / Electron / 腾讯系等自绘光标的程序
+- 设置窗口与托盘菜单改完立即生效（热加载配置，不用重启）
+- 像素基线：两套 fixture 各 28 帧，改渲染代码前后的逐字节回归网
+
+还没做（按优先级）：
+
+- **状态切换热键** `[switch] hotkey`：旧配置里的 `{LShift}` 只被迁移进 `config.ini`，功能本身尚未实现
+- **皮肤包的自主添加**：设置页只能列出现有包、打开目录、重新扫描；新建 / 导入 / 删除明确不做
+- **名单手输**：只能在「当前开着窗口的程序」里挑，没在跑的程序仍需手改 `config.ini`
+- 提权窗口（UIPI）里的状态读取、打包签名与开源流程（P3）
 
 ## 构建
 
@@ -63,23 +93,82 @@ RUSTUP_DIST_SERVER=https://rsproxy.cn rustup target add i686-pc-windows-msvc
 
 产物：target\debug\input-tip-ng.exe / target\release\input-tip-ng.exe。
 
+### 部署：只走 tools/build.ps1
+
+日常构建发布不要手工复制 exe：
+
+```powershell
+pwsh -File tools\build.ps1          # 构建 → 停实例 → 备份 → 部署 → 启动
+pwsh -File tools\build.ps1 -NoStart # 只构建部署，不启动
+```
+
+它依次做：`cargo build --release` → `--exit` 通知旧实例退出（等不到就强杀）→ 备份到 `.backup/`
+（只留最近 5 份）→ 经盘根中转目录同卷 Move 到仓库根并校验哈希 → 检查完整性标签 → 启动 `--autostart`。
+
+**手工复制会踩的坑**：仓库或 `D:\Codes` 被沙箱打过 Low 完整性标签时，复制进去的 exe 会继承成 Low，
+启动后写不进 %LOCALAPPDATA%（日志、配置、钩子 DLL 全部静默失败，看着「进程起来了」其实什么都没生效）。
+脚本走「盘根中转 + 同卷 Move」，标签跟着文件走。细节与修复命令见 [docs/build.md](docs/build.md)。
+
 ## 命令行
 
+常驻进程与实例：
+
 ```
-input-tip-ng                       启动常驻进程
-input-tip-ng --autostart           由计划任务/注册表启动时使用（等同无参数）
-input-tip-ng --install-autostart   注册开机自启（首选计划任务，失败回退 Run 键）
-input-tip-ng --uninstall-autostart 移除全部自启项
-input-tip-ng --check-autostart     检查自启状态并自愈（退出码 0 表示健康）
-input-tip-ng --exit                通知正在运行的实例退出
-input-tip-ng --probe               打印前台进程/状态/caret 探测详情（排障用）
-input-tip-ng --migrate <旧配置>    从旧版 InputTip 的 config.ini 迁移文字牌/白名单/运行参数
+input-tip-ng                        启动常驻进程
+input-tip-ng --autostart            由计划任务 / 注册表启动时使用（等同无参数）
+input-tip-ng --exit                 通知正在运行的实例退出
+input-tip-ng --settings             打开设置窗口
+input-tip-ng --bot <命令>           给运行中的机器人发一条命令，例如 --bot "pose yaw=0.8 ttl=1200"
+```
+
+开机自启：
+
+```
+input-tip-ng --install-autostart    注册开机自启（首选计划任务，失败回退 Run 键）
+input-tip-ng --uninstall-autostart  移除全部自启项
+input-tip-ng --check-autostart      检查自启状态并自愈（退出码 0 表示健康）
+input-tip-ng --autostart-run        按已注册的任务立刻拉起一次（验证自启真能启动程序）
+```
+
+排障与诊断（只读，不改配置、不动常驻进程）：
+
+```
+input-tip-ng --probe                前台窗口的进程 / 状态 / caret 探测详情，含注入判定
+input-tip-ng --diag                 光标探测全链路
+input-tip-ng --uia-dump             摊开 UIA 文本模式的每一项能力
+input-tip-ng --uia-pid <pid>        对指定进程做同样的摊开（不要求它在最前）
+input-tip-ng --ia2-test <HWND>      IAccessible2 光标探测
+input-tip-ng --estimate-test [pid] [n]  摊开「文本 + 字体推算光标」的每一步
+input-tip-ng --bitness [pid]        打印进程位宽（不给 pid 就看前台窗口）
+input-tip-ng --export-test [pid] [模块] [符号]  在目标进程里解析导出地址（不注入）
+input-tip-ng --log-test             自检数据目录能否写入，打印真实错误
+input-tip-ng --mem-report           按子系统分段测量本进程内存
+input-tip-ng --mem-loop [次数]      连打 N 次光标探测，看内存 / 线程 / 句柄涨在哪一级
+input-tip-ng --watch <pid> [秒]     每秒采样另一进程的内存 / GDI / USER / 句柄
+```
+
+呈现、皮肤与配置：
+
+```
 input-tip-ng --preview [CN|EN|CAPS|US|JP|KR]  在屏幕上预览一次提示牌（可传多个状态交替刷新，如 CN,EN）
-input-tip-ng --skins               列出皮肤包与当前选择（放一个目录就是注册一个皮肤）
+input-tip-ng --skins                列出皮肤包与当前选择（放一个目录就是注册一个皮肤）
+input-tip-ng --face-test <图片>     检查图片 / GIF 能否解码，打印尺寸与每帧时长
+input-tip-ng --layout-dump <页> [宽]  转储设置页的布局数值（校验排版用）
+input-tip-ng --gen-icon <输出 ico>  生成 16~256 的多尺寸应用图标
+input-tip-ng --migrate <旧配置>     从旧版 InputTip 的 config.ini 迁移文字牌 / 白名单 / 运行参数
 input-tip-ng --baseline <目录>      记录各状态 × 四档 DPI 的像素基线（重构的验收网）
 input-tip-ng --baseline-check <目录> 重新渲染并与基线逐字节比对（一致退出 0，否则 1）
-input-tip-ng --version / --help
 ```
+
+注入链路：
+
+```
+input-tip-ng --inject-verdict <exe...>  判定「这个程序为什么不注入」：内置 / 自定 / 排除 / 未列入
+input-tip-ng --inject-test <pid>    验证注入式光标读取链路
+input-tip-ng --inject-bench <pid> [轮数]  实测单次注入查询耗时
+```
+
+`--version` / `--help` 看版本与本帮助；未知参数打印帮助并以退出码 2 结束。
 
 ## 像素基线（改渲染代码前先看这一节）
 
@@ -112,22 +201,26 @@ $env:ITNG_CONFIG = "tools\baseline\config-dot.ini"
 - **配置是 fixture，不是你的实际配置**：`ITNG_CONFIG` 指到别处就是为了不受日常调参影响。
   改了 fixture 里影响外观的项（字号、圆角、字色、dot_size…）必须重录基线。
 
-## 注入式光标（可选，默认关闭）
+## 注入式光标（默认开启）
 
 Chromium/Electron/Qt 不通过公开 API 暴露文本光标，公开的 UIA/MSAA 在这些程序里拿不到位置。
-可选方案：把 `input-tip-hook.dll` 注入目标进程，在它的 UI 线程里读 `GetCaretPos`
-（只读，不改目标任何状态），经共享内存回传。
+做法是注入一份小钩子 DLL：宿主往目标窗口发私有消息，钩子在**目标自己的 UI 线程**里取光标
+（只读，不改它的任何业务状态），经共享内存回传。
 
-- 构建：`cargo build -p input-tip-hook --release`，把 `target/release/input_tip_hook.dll`
-  复制成 `input-tip-hook.dll` 放到主程序同目录
-- DLL 名不再写死：程序会挑同目录下**修改时间最新**的 `input-tip-hook*.dll` /
-  `input_tip_hook*.dll`。已注入的进程会锁住旧 DLL（Windows 不允许覆盖已加载模块），
-  升级时请以新文件名并存，例如 `input-tip-hook-v3.dll`
-- 开启：配置里
+- 钩子是内嵌的，不用手工放 DLL：`build.rs` 把 `input-tip-hook` 编成 `hook64.dll` / `hook32.dll`，
+  用 `include_bytes!` 嵌进 exe；运行时按目标位宽释放到
+  `%LOCALAPPDATA%\input-tip-ng\bin\input-tip-hook-x64-<哈希>.dll`。文件名带内容哈希，
+  所以升级后是新名字，不会被已注入进程锁着的旧文件挡住。
+- 取光标的顺序：TSF（Chromium / Electron 唯一给得出真插入点的那条）→ GTI / `GetCaretPos`
+  （原生控件）→ 输入法组合窗口（组字期间的近似）。
+- `bin` 目录会自己清理：同架构的旧哈希、早期 `input-tip-hook-<16 位十六进制>.dll` 的老命名都会删；
+  另一种架构的当前文件不动（可能正被别的进程加载）。
+- 释放失败怎么查：`ITNG_DLL_DEBUG=1` 把每一步打到 stderr（内嵌为空、目录写不进去这类静默失败最难查）。
+- 开关在配置里（默认开启，不需要就关掉；旧配置里显式写过 `false` 的保持关闭）：
 
 ```ini
 [inject]
-enabled=true
+enabled=true     ; 默认 true
 exes=            ; 额外要注入的程序（留空就用内置名单）
 exes_exclude=    ; 排除，优先级最高
 ```
@@ -143,9 +236,7 @@ exes_exclude=    ; 排除，优先级最高
 - 通讯协议：宿主发私有消息 `0x8051`（wParam = 序号），DLL 的窗口子类化回调把
   `{seq, left, top, width, height}` 写进共享内存 `Local\input-tip-ng-caret-<pid>`；
   `width = -1` 表示回调跑到了但目标当前没有光标。
-- **x64 与 x86 目标都支持**：exe 里内嵌两份钩子 DLL（`hook64.dll` / `hook32.dll`），
-  按目标位宽释放到数据目录（`input-tip-hook-x64-<哈希>.dll` / `-x86-`）。注入前用
-  `IsWow64Process2` 读目标位宽；某份 DLL 没编出来（比如本机没装 i686 目标）时**直接判死**、
+- **x64 与 x86 目标都支持**：注入前用 `IsWow64Process2` 读目标位宽，选对应的那份；某份 DLL 没编出来（比如本机没装 i686 目标）时**直接判死**、
   记一条 warn（每个进程只记一次），光标退回 UIA / 文本推算 / 鼠标——不会崩、
   也不会每拍重试一次注定失败的注入。日志里 `k=5` 就是这个原因。
 - 跨位宽的关键不在「多一份 DLL」，而在**远程解析 `LoadLibraryW`**：32 位目标的 kernel32
@@ -177,23 +268,48 @@ UIA 常常只给文本范围不给包围盒；`auto` 在这些程序里会自动
 一点被拉回，看起来是「被甩出去又拽回来」。参数在 `src/skin/robot.rs::motion()`，
 不在通用层里，换皮肤不会牵连别的形态。
 
+## 托盘菜单
+
+左右键都弹同一个菜单（旧版左键直接切暂停，容易误触）：
+
+| 菜单项 | 作用 |
+| --- | --- |
+| 暂停提示 / 恢复提示 | 只停提示牌，常驻进程照常跑（托盘路径不碰运行时状态，避免死锁） |
+| 设置… | 打开设置窗口（等同 `--settings`） |
+| 打开配置文件 / 打开日志目录 | 资源管理器打开对应位置 |
+| 退出 | 结束常驻进程（等同 `--exit`） |
+
+托盘图标用固定 GUID：程序重启或异常退出后由 Shell 替换旧图标，不会堆积点了没反应的死图标。
+
 ## 设置窗口
 
-托盘菜单 →「设置…」。四个页面，改完立即生效（常驻进程会热加载配置，不用重启）：
+托盘菜单 →「设置…」。窗口 960×640 DIP、全部自绘（含标题栏），布局按这个尺寸算死，改完立即生效
+（常驻进程热加载配置，不用重启）。七个页面：
 
 | 页面 | 能调什么 |
 | --- | --- |
-| 常规 | 开机自启（开关下面是真实状态：计划任务是否真的装了）、静止多久后收起、空闲轮询间隔 |
-| 外观 | 内容来源（文字 / 图片）、字号或图片边长、圆角、不透明度、切换过渡时长；「预览提示牌」会在屏幕上显示 3 秒真实效果 |
-| 状态 | 中文 / 英文 / 大写锁定 / 美式键盘 / 日文 / 韩文 各自的底色，一排预设色块点一下就换；色板外的颜色仍可在 config.ini 里写 `0xRRGGBB` |
-| 跟随 | 跟随方式（自动 / 光标 / 鼠标）、光标右缘间距、鼠标右缘/下缘间距、抖动死区、停留时间 |
-| 规则 | 注入式读取光标、直接打开 config.ini、直接打开日志目录 |
+| 常规 | 显示提示、字体、字重、开机自启（开关下面是**真实**状态：计划任务是否真的装了）、静止多久后收起、空闲轮询间隔、动画节拍 |
+| 外观 | 内容来源（文字 / 圆点 / 图片 / 机器人 / 用户皮肤包）、该形态自己的尺寸与颜色、不透明度、过渡动画、切换过渡；「预览提示牌」显示 3 秒真实效果 |
+| 状态 | 六种状态各一行：左边文本框直接改该状态显示的字（中文输入法可用），右边一排色块换底色 |
+| 跟随 | 跟随方式、落点、间距与微调（0.5 一档）、抖动死区、停留时间、鼠标间距 |
+| 规则 | 显示开关、**不显示的程序 / 只在这些程序显示**、注入开关、**不注入的程序 / 额外注入的程序**；名单点「＋」从当前开着的窗口程序里挑，点「×」移除 |
+| 皮肤 | 当前皮肤、已扫描到的皮肤包、打开皮肤目录、重新扫描 |
+| 关于 | 打开 config.ini、打开日志目录、版本号 |
 
-两点说明：
+几点说明：
 
+- **名单是可视化编辑的**：不用记 exe 名，从正在运行的程序里点一下加入；写回的是
+  `[rules] show/hide` 与 `[inject] exes/exes_exclude`，与手改 config.ini 等价。
 - 「预览」调的是真实的 `--preview`，屏幕上看到的就是最终效果，不是窗口里画个近似图。
 - 图片模式多出「图片目录」一行：选一个目录，里面按状态名放 `cn.png` / `en.gif` / `caps.png`…
   就会自动用上（也支持直接写 `image.<状态>` 指定单个文件，那个优先）。
+- 色板外的颜色仍可在 config.ini 里写 `0xRRGGBB`；设置页显示的都是**生效值**
+  （皮肤包改过的也照实显示）。
+
+**为什么是自绘**：原生控件的 focus 虚线框、黑色边框、默认间距压不住，高 DPI 下尺寸也不跟手。
+自绘只依赖 Direct2D / DirectWrite，与提示牌同一套渲染路径。图标用 Lucide（ISC 许可）的路径数据
+内嵌绘制，不用 Emoji、不用字体图标。配色只有一套灰阶 + 一个低饱和石墨蓝，定义在
+`src/ui/theme.rs`。
 
 ## 形态与皮肤
 
@@ -299,9 +415,10 @@ bg.EN = 0x87CEFA
 - 设置页里的尺寸/开关显示的是**生效值**（皮肤包改过的也照实显示），拖一下才会写成你的显式配置。
 - 仓库里的 `tools/baseline/skins/minimal-dot/` 是个可直接抄的例子。
 
-内容与呈现是分开的：`skin`（`chip` / `dot` / `image`）只负责产出「一帧像素」，
+内容与呈现是分开的：`skin`（`chip` / `dot` / `image` / `robot`）只负责产出「一帧像素」，
 `present` 负责窗口、淡入淡出与贴图，`placement` 负责落点。加一种新形态就是加一个
 `skin::render` 分支——窗口那套不用动。
+
 ## 出现、收起与切换
 
 - 出现：从 0 淡入 130ms；收起：淡出 110ms。`[symbol] animate=false` 可以整套关掉
@@ -315,8 +432,8 @@ bg.EN = 0x87CEFA
 - 鼠标跟随有一道**抖动死区** `[symbol] jitter_px`（默认 2 像素），但它**只在指针静止时生效**：
   指针一移动就直接跟真实位置。动的时候还留着 2px 死区，落点会「攒够 2px 才跳一次」，
   慢速拖动看起来是一顿一顿的抖动。设成 `0` 则静止时也完全跟手。
-- 配置改了不用重启：常驻进程每 400ms 看一次 `config.ini` 的修改时间，改了就地热加载
-  （主题、文字、规则、轮询间隔都换）。设置窗口里拖滑块能立刻在屏幕上看到效果。
+- 配置改了不用重启：常驻进程每 400ms 比对一次 `config.ini` 的**内容**（不看 mtime —— 写回同样内容不算变化，
+  免得热加载被自己的写盘反复触发），变了就重载主题、文字、规则、轮询间隔。设置窗口里拖滑块能立刻在屏幕上看到效果。
 
 ## 性能与帧率
 
@@ -338,7 +455,17 @@ bg.EN = 0x87CEFA
 ## 数据与日志
 
 - 配置：%LOCALAPPDATA%\input-tip-ng\config.ini（UTF-8，INI，可直接手改）
-- 日志：%LOCALAPPDATA%\input-tip-ng\logs\{app,autostart}-YYYY-MM-DD.log（单文件超 2MB 滚动）
+- 日志：%LOCALAPPDATA%\input-tip-ng\logs\{scope}-YYYY-MM-DD.log，按子系统分文件（见下），单文件超 2MB 滚动
+
+| scope | 内容 |
+| --- | --- |
+| `app` | 常驻进程主流程（单实例、退出、看门狗告警） |
+| `autostart` | 自启安装 / 自检 / 修复的每一步 |
+| `config` | 配置读写与旧配置迁移 |
+| `paint` | 绘制表面（D2D / DWrite）的创建与释放 |
+| `skin` | 皮肤渲染（含机器人、图片 / GIF 解码） |
+| `tray` | 托盘图标与菜单 |
+| `ui` | 设置窗口（保存失败就写在这里） |
 
 ## 开机自启怎么做的
 
@@ -377,7 +504,6 @@ UI 线程 3 秒没有推进，疑似卡死（托盘无响应 / 牌子不跟随�
 它们会就地派发消息，如果派发进来的托盘回调再去抢同一把锁，就是同一线程二次加锁 ——
 永久卡死且 CPU 为 0。11-25 已修：托盘路径完全不碰运行时状态（暂停状态改用原子量），
 其余重入改成 `try_lock`（最坏只跳过一拍并留日志）。
-5. **开发构建不登记自启**：路径含 `target\debug` / `target\release` 时只自检不写任务，避免测试把临时路径写进登录项。
 
 ### 排障顺序
 
@@ -390,29 +516,58 @@ UI 线程 3 秒没有推进，疑似卡死（托盘无响应 / 牌子不跟随�
 
 ```
 src/
-  main.rs        入口与命令行分发
-  app.rs         常驻外壳：单实例、消息循环、每拍编排（只决定「显示什么」，不决定「怎么画」）
-  paint.rs       绘制表面：D2D/DWrite 工厂与按尺寸复用的离屏画布
-  skin/          皮肤：把内容变成一帧像素
-    chip.rs        纯色圆角块 + 文字
-    dot.rs         纯色圆点（圆角拉满）
-    image.rs       用户图片 / GIF（WIC 解码）
+  main.rs        入口：只声明模块，把控制权交给 cli::start()
+  app/           常驻外壳：单实例、隐藏窗口、消息循环、每拍编排
+    tick.rs        一拍只负责顺序
+    decide.rs      采样与判定（前台窗口、名单、IME 状态、caret、指针、落点）
+    commit.rs      提交（重画、挪窗口、淡入淡出、收起、动效推进）
+    events.rs      Event 派生与广播（TypingStart / TypingStop / StateChanged / ProcChanged）
+    reload.rs      配置热加载
+    watchdog.rs    心跳看门狗：UI 线程卡住会写日志
+  cli/           命令行：run / diag / preview / skins / inject_cmd / autostart_cmd
+  config/        配置：ini 解析、主题类型、皮肤包扫描、注入名单、生效值解析
+  caret/         光标探测：gti → ia2 → uia → msaa → anchor 逐级降级（全部只读），另有 estimate 推算
+  skin/          皮肤：把内容变成一帧像素（chip / dot / image / robot / robot_draw）
   present/       呈现：置顶分层窗口、淡入淡出、交叉淡化、贴图
-  placement.rs   落点：光标相对位置、鼠标与抖动死区、90ms 补间
-  signal.rs      信号与槽：状态/光标广播给订阅者（托盘提示、诊断日志）
+  ui/            设置窗口，全部自绘：theme（唯一色源）/ gfx（全缓存）/ icons / layout / draw / edit / pages
   autostart.rs   开机自启：计划任务 COM / Run 键 / 自检自愈
   baseline.rs    像素基线：渲染快照与逐字节比对
-  config.rs      INI 配置读写
+  bot.rs         外部控制：命名管道 \\.\pipe\input-tip-ng-bot
+  icon.rs        应用图标：多尺寸 ICO 生成与内嵌取用
+  ime.rs         输入法状态：IMM 优先、WM_IME_CONTROL 兜底、按进程记忆
+  inject.rs      注入式光标：远程加载、共享内存、跨位宽
   log.rs         数据目录与日志
+  mem.rs         内存归因（--mem-report）
+  migrate.rs     旧版 config.ini 迁移
+  motion.rs      落点推进：Snap / Spring
+  paint.rs       绘制表面：D2D/DWrite 工厂与按尺寸复用的离屏画布
+  placement.rs   落点算术与抖动死区
+  process.rs     前台进程识别（exe 名与位宽）
+  signal.rs      信号与槽（分发阶段不做跨进程调用）
+  state.rs       六种输入状态与固定映射
+  token.rs       进程身份诊断（AppContainer / 低完整性）
+  tray.rs        托盘图标与右键菜单
+hook/            注入钩子 DLL（TSF），build.rs 编成 x64 / x86 两份内嵌进 exe
 tools/
-  baseline/      像素基线的固定配置、皮肤包示例与 golden 快照
-  probe32/       32 位注入探针（只开窗等消息，验证跨位宽注入用）
-  build.ps1      标准构建与部署
-docs/
-  constraints.md       硬约束（改代码前必读）
-  config-migration.md  旧版 config.ini 到新配置的映射
-PLAN.md          阶段计划、验收矩阵、技术决策
+  build.ps1      构建 + 部署（唯一发布路径，见 docs/build.md）
+  probe-settings.ps1  设置页体检：类光标、响应性、整窗重绘耗时
+  measure-*.ps1  跟随手感测量（fast / slow / 常规）
+  baseline/      像素基线 fixture、示例皮肤包与 golden 快照
+  probe32/       32 位注入探针（验证跨位宽链路）
+docs/            见下表
+PLAN.md          阶段计划、验收矩阵、技术决策、逐轮记录
 ```
+
+| 文档 | 内容 |
+| --- | --- |
+| [constraints.md](docs/constraints.md) | 硬约束，改代码前必读 |
+| [build.md](docs/build.md) | 构建部署流程与低完整性标签的坑 |
+| [config-migration.md](docs/config-migration.md) | 旧版 config.ini 的映射与语义变更 |
+| [bot-control.md](docs/bot-control.md) | 机器人外部控制协议 |
+| [refactor-2026-12-04.md](docs/refactor-2026-12-04.md) | 解耦 + 设置页重写的施工图与实测数据 |
+| [handoff-2026-12-04.md](docs/handoff-2026-12-04.md) | 最近一轮交接：做了什么、验证到哪、还欠什么 |
+
+更早的 handoff（12-02 / 12-01 / 11-26）记录的是各自当时的现场与踩坑，按日期顺着读。
 
 ## 与旧版 InputTip 的关系
 

@@ -17,18 +17,19 @@
    否则抗锯齿会被窗口边界裁成硬边。
 8c. **提示窗必须置顶**：WS_EX_TOPMOST + 每次显示 SetWindowPos(HWND_TOPMOST)。缺少置顶时 IsWindowVisible 仍为 true、
    窗口矩形也正确，但会被前台全屏窗口盖住——屏幕上看不见，极难排查。
-8d. **caret 要两级取法**：GetGUIThreadInfo 优先；失败时 AttachThreadInput + GetCaretPos（Win11 记事本等控件
-   不给 GUITHREADINFO 的 caret 字段）。
+8d. **caret 走多级降级，禁止 AttachThreadInput + GetCaretPos**：顺序是 gti → ia2 → uia → msaa → anchor，
+   另有注入式（TSF）与「文本 + 字体推算」两条补充。AttachThreadInput 实测会干扰目标应用的输入法状态，
+   已明确不用（见 `src/caret/mod.rs`）。
 9. **界面不写控件背后的说明**：不用「例如……」「勾选后……」这类旁注，靠标题、控件类型、色彩引导。
 10. **主题色与图标同源**：一种状态一种颜色，图标、提示牌、设置界面同色值，禁止风格混搭。
 11. **中文注释、中文文档**：面向单人维护。
 12. **兼容旧配置语义**：映射写在 docs/config-migration.md，改格式必须同步更新该文件。
 13. **日志可排障**：失败路径一律写日志（含原因与修复动作），日志自身失败不得影响主流程。
-14. **动渲染代码必须过像素基线**：改 `symbol.rs` / `face.rs` / 任何影响像素或落点的地方，
+14. **动渲染代码必须过像素基线**：改 `src/paint` / `src/present` / `src/skin` / `src/placement` 里任何影响像素或落点的地方，
     提交前跑 `--baseline-check tools/baseline/golden`（先 `ITNG_CONFIG=tools/baseline/config.ini`）。
     要改的是「本该变」的东西（比如圆角算法），就重录基线并把 `manifest.txt` 的差异一起提交，
     别让 red 基线在仓库里躺着。基线是本机的网，换机器要重录。
-15. **退出前显式释放 Direct2D / DirectWrite**（`symbol::release()`）。这两个工厂放在
+15. **退出前显式释放 Direct2D / DirectWrite**（`paint::release()`；设置窗口另有 `ui::gfx::release()`）。这两个工厂放在
     thread_local 里，`ExitProcess` 不跑 TLS 析构，它们的 DLL 卸载回调会把进程退出码改成
     0x87A —— 命令行工具就判不出成败了。凡是「建过渲染上下文再退出」的路径都要调它：
     常驻进程退出、`--preview`、`--baseline*` 已经加了，新加命令照此办理。

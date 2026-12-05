@@ -3,47 +3,50 @@
 来源：D:\Program Files\InputTip-main\src\data\config.ini（老大本机在用配置，241 行 / 216 个键）。
 迁移原则：**只迁移实际启用的方案**；旧版未启用的功能不映射、不实现。
 
-## 1. 已启用的提示方案：光标旁文字符号
+## 1. 实际迁移的键（`src/migrate.rs` 的实现）
 
-| 旧键 | 当前值 | 新键 | 备注 |
-| --- | --- | --- | --- |
-| caretSymbolType | 3（文字） | symbol.mode | 3 = text；1 图片、2 色块不支持 |
-| caretSymbolTextContentCN/EN/Caps/JP/KR | 漢 / En / Ca / 日 / 韩 | symbol.text.<state> | |
-| caretSymbolTextBgColor* | 0xA4622D / 0x87CEFA / 0xFFD166 / 0xCCCC00 / 0x800080 | symbol.bg.<state> | |
-| caretSymbolTextColor* | 未设置（默认白字） | symbol.fg.<state> | 默认 0xFFFFFF |
-| caretSymbolTextFont* | 霞鹜文楷等宽 | symbol.font | 缺字体时回退微软雅黑 |
-| caretSymbolTextSize* | 11 | symbol.size | 逻辑像素，渲染时乘 DPI |
-| caretSymbolTextWeight* | 500 | symbol.weight | 映射 DirectWrite Medium |
-| caretSymbolTextTransparent* | 100 | symbol.opacity | 语义待 P1 用截图对照确认（旧版命名与取值不一致） |
-| caretSymbolTextCornerPreference / EdgeStyle | 3 / 1 | symbol.corner / symbol.border | 3 = 圆角 |
-| caretSymbolOriginY | above | symbol.origin | 光标上方 |
-| symbolNearCursorOffsetX / Y | 0 / -20 | symbol.offset | |
-| caretSymbolHideDelay | 500 | symbol.hide_delay_ms | |
+旧文件的键都在 `[Settings]` 节；下表是代码真正搬运的那些，其余键一律不动。
 
-## 2. 白名单（旧版 [Window.CaretSymbol.Rule.*]，全部 trigger=show）
+| 旧键 | 新键 | 备注 |
+| --- | --- | --- |
+| caretSymbolTextContentCN/EN/Caps/JP/KR | `[symbol] text.CN` / `text.EN` / `text.CAPS` / `text.JP` / `text.KR` | 空值跳过 |
+| caretSymbolTextBgColor* | `[symbol] bg.CN` … `bg.KR` | 原样搬 `0xRRGGBB` |
+| caretSymbolTextFontCN（EN 兜底） | `[symbol] font` | 字体缺失时渲染回退 |
+| caretSymbolTextSizeCN（EN 兜底） | `[symbol] size` | 按「磅」解释，渲染时乘 DPI |
+| caretSymbolTextWeightCN（EN 兜底） | `[symbol] weight` | DirectWrite Medium = 500 |
+| caretSymbolTextTransparentCN（EN 兜底） | `[symbol] opacity` | 旧版 100 = 不透明，直接当百分比 |
+| symbolNearCursorOffsetX / Y | `[symbol] offset_x` / `offset_y` | `caretSymbolOriginY=above` 时 Y 统一成负数 |
+| caretSymbolHideDelay | `[symbol] hide_delay_ms` | 毫秒，原样搬 |
+| `[Window.CaretSymbol.Rule.*]`（trigger=show） | `[rules] show=a.exe,b.exe` | 单键逗号分隔，进程名按大小写去重 |
 
-旧版按「进程名 +（可选）标题」逐条建规则，共 24 条。新配置先收敛为进程名列表，标题随后续规则引擎再引入：
+**不迁移**（旧版有、新版没这功能）：`caretSymbolType`（形态改由 `[symbol] skin` 决定）、
+`caretSymbolTextColor*`（新版只有一个 `[symbol] fg`）、`caretSymbolTextCornerPreference` / `EdgeStyle`
+（圆角统一走 `[symbol] corner`，边框不做）、`inputMethodDetectionMode` / `inputMethodDetectionTimeout`
+（新版多路探测，没有对应开关）、`keepCapsLockWhenStateSwitch`、`runCodeWithAdmin`。
 
-bongo-cat.exe, Code.exe, DingTalk.exe, QQ.exe, Typora.exe, Weixin.exe, msedge.exe, POWERPNT.EXE, GitMind.exe, WINWORD.EXE, Plain Craft Launcher 2.exe, EXCEL.EXE, project-graph.exe, ONENOTE.EXE, wps.exe（3 条不同标题）, fdm.exe, chrome.exe, explorer.exe, Unity Hub.exe, Animate.exe, Illustrator.exe, Files.exe
+## 2. 白名单怎么落
 
-新形态（P1 只支持进程名）：
+旧版按「进程 +（可选）标题」逐条建规则，共 24 条，全部 `trigger=show`。新版只按进程名，写成一个逗号
+分隔的键 —— 没有按标题的规则引擎，标题条件会被丢掉：
 
-[rules.show]
-1=Code.exe
-2=Typora.exe
+```ini
+[rules]
+show=Code.exe,Typora.exe,msedge.exe
+```
+
+当时实测的那 24 条：bongo-cat.exe, Code.exe, DingTalk.exe, QQ.exe, Typora.exe, Weixin.exe, msedge.exe,
+POWERPNT.EXE, GitMind.exe, WINWORD.EXE, Plain Craft Launcher 2.exe, EXCEL.EXE, project-graph.exe,
+ONENOTE.EXE, wps.exe（3 条不同标题）, fdm.exe, chrome.exe, explorer.exe, Unity Hub.exe, Animate.exe,
+Illustrator.exe, Files.exe。
 
 ## 3. 行为与运行参数
 
-| 旧键 | 值 | 新键 | 说明 |
-| --- | --- | --- | --- |
-| launchAtStartup | 2 | autostart.enabled = true | 旧方式为启动文件夹快捷方式，新版改计划任务 |
-| language | zh-CN | app.language | |
-| pollInterval | 20 | app.poll_interval_ms | |
-| inputMethodDetectionMode | general | ime.mode | |
-| inputMethodDetectionTimeout | 200 | ime.timeout_ms | |
-| inputMethodSwitchState | {LShift} | switch.hotkey | P2 |
-| keepCapsLockWhenStateSwitch | 0 | switch.keep_caps | P2 |
-| runCodeWithAdmin | 0 | 无 | 新版不做自动提权 |
+| 旧键 | 新键 | 说明 |
+| --- | --- | --- |
+| language | `[app] language` | |
+| pollInterval | `[app] poll_interval_ms` | 新版另有 `[app] anim_interval_ms`（动画节拍） |
+| launchAtStartup=2 | `[autostart] enabled=true`、`method=task` | 旧版是启动文件夹快捷方式，新版改计划任务 |
+| inputMethodSwitchState={LShift} | `[switch] hotkey` | **只存值，热键功能尚未实现** |
 
 ## 4. 明确不迁移（旧版未启用或已决定不做）
 
@@ -59,12 +62,16 @@ bongo-cat.exe, Code.exe, DingTalk.exe, QQ.exe, Typora.exe, Weixin.exe, msedge.ex
 | symbolJABActive | 0 | JAB/JetBrains 桥接不做 |
 | iconRunning / iconPaused / trayTipTemplate | 默认值 | 托盘文案 P2 重新设计 |
 
-## 5. 迁移动作（实现于 P1）
+## 5. 迁移怎么跑
 
-1. 读取旧 config.ini（先探测 BOM，兼容 UTF-16LE 与 UTF-8）。
-2. 按上表生成新 %LOCALAPPDATA%\input-tip-ng\config.ini。
-3. 旧文件不动，日志记录迁移结果；新配置已存在时不覆盖。
-4. 迁移后提示对比一次视觉效果，确认颜色/字号/位置一致。
+```
+input-tip-ng --migrate "D:\Program Files\InputTip-main\src\data\config.ini"
+```
+
+1. 先探 BOM：UTF-16LE（旧版默认）与 UTF-8 都支持，无 BOM 按 UTF-8 读。
+2. 现有新配置先备份成 `config.ini.bak`，再逐项写入。
+3. 旧文件原样不动，不删不改名。
+4. 每项搬运结果打到终端并写日志（scope `migrate`），末尾给出新配置路径。
 
 ## 6. 新版内部的语义变更（与旧版无关，但会影响手改配置）
 
