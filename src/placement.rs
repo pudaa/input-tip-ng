@@ -117,3 +117,106 @@ pub fn tween_done(elapsed_ms: f32) -> bool {
 pub fn worth_tweening(from: (i32, i32), to: (i32, i32)) -> bool {
     (from.0 - to.0).abs() + (from.1 - to.1).abs() > 1
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 光标 2x20（一格里的一根竖条），牌子 20x20
+    fn caret() -> RECT {
+        RECT { left: 100, top: 100, right: 102, bottom: 120 }
+    }
+
+    fn policy(anchor: Anchor, align: Align, gap: f32, shift: f32) -> Policy {
+        Policy { offset: (8, -20), anchor, gap, shift, align }
+    }
+
+    #[test]
+    fn explicit_pos_wins() {
+        // 鼠标模式由调用方算好坐标，这里只负责照办
+        let p = policy(Anchor::Right, Align::Center, 4.0, 0.0);
+        assert_eq!(place(&caret(), (20, 20), 96, &p, Some((7, 9))), (7, 9));
+    }
+
+    #[test]
+    fn right_anchor_uses_offset_x_and_ignores_offset_y() {
+        let p = policy(Anchor::Right, Align::Center, 4.0, 0.0);
+        // offset = (8, -20)：只有 x 参与，y 由「相对光标垂直居中」决定（历史行为）
+        assert_eq!(place(&caret(), (20, 20), 96, &p, None), (110, 100));
+    }
+
+    #[test]
+    fn left_anchor_flips_side_and_uses_shift_vertically() {
+        let p = policy(Anchor::Left, Align::Center, 4.0, 2.0);
+        assert_eq!(place(&caret(), (20, 20), 96, &p, None), (76, 102));
+    }
+
+    #[test]
+    fn below_anchor_honours_alignment() {
+        let c = caret();
+        let center = place(&c, (20, 20), 96, &policy(Anchor::Below, Align::Center, 4.0, 0.0), None);
+        let left = place(&c, (20, 20), 96, &policy(Anchor::Below, Align::Left, 4.0, 0.0), None);
+        let right = place(&c, (20, 20), 96, &policy(Anchor::Below, Align::Right, 4.0, 0.0), None);
+        // 按字符格居中 = 91；贴心插入点 = 100；贴右缘 = 82
+        assert_eq!(center, (91, 124));
+        assert_eq!(left, (100, 124));
+        assert_eq!(right, (82, 124));
+    }
+
+    #[test]
+    fn above_anchor_sits_on_top() {
+        let p = policy(Anchor::Above, Align::Left, 4.0, 0.0);
+        assert_eq!(place(&caret(), (20, 20), 96, &p, None), (100, 76));
+    }
+
+    #[test]
+    fn gap_scales_with_dpi() {
+        let p = policy(Anchor::Below, Align::Left, 4.0, 0.0);
+        // 100% / 125% / 200%：4px 的间距分别落到 4 / 5 / 8
+        assert_eq!(place(&caret(), (20, 20), 96, &p, None).1, 124);
+        assert_eq!(place(&caret(), (20, 20), 120, &p, None).1, 125);
+        assert_eq!(place(&caret(), (20, 20), 192, &p, None).1, 128);
+    }
+
+    #[test]
+    fn mouse_target_swallows_small_jitter() {
+        let mut anchor = None;
+        let first = mouse_target((10, 10), (12, 12), 96, 2, &mut anchor);
+        assert_eq!(first, (22, 22));
+        // 指针抖动 1px：沿用已认下的点，牌子不动
+        assert_eq!(mouse_target((11, 11), (12, 12), 96, 2, &mut anchor), (22, 22));
+        assert_eq!(mouse_target((9, 9), (12, 12), 96, 2, &mut anchor), (22, 22));
+        // 超出死区才换目标
+        assert_eq!(mouse_target((13, 13), (12, 12), 96, 2, &mut anchor), (25, 25));
+    }
+
+    #[test]
+    fn jitter_zero_follows_every_pixel() {
+        let mut anchor = None;
+        assert_eq!(mouse_target((10, 10), (12, 12), 96, 0, &mut anchor), (22, 22));
+        assert_eq!(mouse_target((11, 10), (12, 12), 96, 0, &mut anchor), (23, 22));
+    }
+
+    #[test]
+    fn mouse_offset_scales_with_dpi() {
+        let mut anchor = None;
+        // 200% 下 12px 的间距变成 24px
+        assert_eq!(mouse_target((0, 0), (12, 12), 192, 0, &mut anchor), (24, 24));
+    }
+
+    #[test]
+    fn tween_eases_to_target() {
+        assert_eq!(tween((0, 0), (100, 0), 0.0), (0, 0));
+        assert_eq!(tween((0, 0), (100, 0), TWEEN_MS), (100, 0));
+        // 缓出：一半时间已经走完超过一半路程
+        let mid = tween((0, 0), (100, 0), TWEEN_MS / 2.0);
+        assert!(mid.0 > 50 && mid.0 < 100, "缓动中点的 x 应在 (50,100)，实际 {}", mid.0);
+    }
+
+    #[test]
+    fn tween_done_and_worth_starting() {
+        assert!(!tween_done(TWEEN_MS - 1.0));
+        assert!(tween_done(TWEEN_MS));
+        assert!(!worth_tweening((0, 0), (1, 0)));
+        assert!(worth_tweening((0, 0), (0, 2)));
+    }
+}

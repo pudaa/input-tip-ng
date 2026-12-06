@@ -106,3 +106,89 @@ pub(super) fn default_ini() -> Ini {
     }
     ini
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 典型的 config.ini 片段：注释、空行、含空格的键、带引号的值、大小写混用
+    const SAMPLE: &str = r#"
+; 注释行（分号）
+# 注释行（井号）
+[app]
+language=zh-CN
+Poll_Ms = 20
+
+[Symbol]
+size="11"
+sum=0x87CEFA
+"#;
+
+    #[test]
+    fn parse_reads_sections_and_keys() {
+        let ini = Ini::parse(SAMPLE);
+        assert_eq!(ini.sections().len(), 2);
+        assert_eq!(ini.get("app", "language"), Some("zh-CN"));
+        // 值两端的空白被裁掉
+        assert_eq!(ini.get("app", "Poll_Ms"), Some("20"));
+    }
+
+    #[test]
+    fn get_ignores_case_for_section_and_key() {
+        let ini = Ini::parse(SAMPLE);
+        assert_eq!(ini.get("APP", "poll_ms"), Some("20"));
+        assert_eq!(ini.get("symbol", "SIZE"), Some("11"));
+    }
+
+    #[test]
+    fn missing_keys_are_none_not_empty() {
+        let ini = Ini::parse(SAMPLE);
+        // 调用方靠 None 区分「没配」与「配了空值」
+        assert_eq!(ini.get("app", "nope"), None);
+        assert_eq!(ini.get("nosuch", "language"), None);
+    }
+
+    #[test]
+    fn quoted_values_are_unwrapped() {
+        let ini = Ini::parse(SAMPLE);
+        assert_eq!(ini.get("symbol", "size"), Some("11"));
+    }
+
+    #[test]
+    fn keys_before_any_section_are_ignored() {
+        let ini = Ini::parse(r#"
+orphan=1
+[app]
+language=zh-CN
+"#);
+        assert_eq!(ini.get("app", "language"), Some("zh-CN"));
+        // 第一节之前没有归属，解析器直接丢弃
+        assert_eq!(ini.sections().len(), 1);
+    }
+
+    #[test]
+    fn render_round_trips_through_parse() {
+        let ini = Ini::parse(SAMPLE);
+        let again = Ini::parse(&ini.render());
+        assert_eq!(again.get("app", "poll_ms"), Some("20"));
+        assert_eq!(again.get("symbol", "sum"), Some("0x87CEFA"));
+    }
+
+    #[test]
+    fn set_replaces_existing_key() {
+        let mut ini = Ini::parse(SAMPLE);
+        ini.set("app", "language", "en-US");
+        assert_eq!(ini.get("app", "language"), Some("en-US"));
+        // 旧键被替换，而不是重复追加一行
+        assert_eq!(ini.render().matches("language=").count(), 1);
+    }
+
+    #[test]
+    fn set_appends_key_and_creates_section() {
+        let mut ini = Ini::parse(SAMPLE);
+        ini.set("app", "anim", "6");
+        assert_eq!(ini.get("app", "anim"), Some("6"));
+        ini.set("rules", "hide", "a.exe,b.exe");
+        assert_eq!(ini.get("rules", "hide"), Some("a.exe,b.exe"));
+        assert_eq!(ini.sections().len(), 3);
+    }
+}

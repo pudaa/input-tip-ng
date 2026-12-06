@@ -177,3 +177,70 @@ impl Motion for Spring {
         self.caret = on;
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_is_immediate() {
+        let mut m = Snap::new();
+        assert_eq!(m.step((5, 6), 0.016), (5, 6));
+        assert_eq!(m.step((50, 60), 0.001), (50, 60));
+        assert_eq!(m.speed(), 0.0);
+        assert_eq!(m.velocity(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn spring_primes_on_first_step() {
+        // 第一次 step 必须先摆到目标，否则牌子会从 (0,0) 飞过来
+        let mut s = Spring::new(20.0, 0.5, 180.0);
+        assert_eq!(s.step((500, 500), 0.016), (500, 500));
+        assert_eq!(s.speed(), 0.0);
+    }
+
+    #[test]
+    fn spring_respects_max_lag() {
+        let mut s = Spring::new(20.0, 0.5, 180.0);
+        s.reset((0, 0));
+        let p = s.step((1000, 0), 0.016);
+        // 落后距离被限幅在 max_lag 附近，且没有越过目标
+        assert!(1000 - p.0 <= 181, "落后 {}px 超过限幅", 1000 - p.0);
+        assert!(p.0 <= 1000);
+    }
+
+    #[test]
+    fn spring_converges_and_stops() {
+        let mut s = Spring::new(20.0, 0.5, 180.0);
+        s.reset((0, 0));
+        for _ in 0..300 {
+            s.step((300, 0), 0.016);
+        }
+        assert_eq!(s.step((300, 0), 0.016), (300, 0));
+        assert!(s.speed() < 5.0, "停下后速度应为 0 附近，实际 {}", s.speed());
+    }
+
+    #[test]
+    fn caret_mode_is_much_stiffer_than_mouse_mode() {
+        // 打字场景要「每拍贴到光标」，跟鼠标才保留惯性
+        let mut mouse = Spring::new(20.0, 0.5, 180.0);
+        let mut caret = Spring::new(20.0, 0.5, 180.0);
+        mouse.reset((0, 0));
+        caret.reset((0, 0));
+        caret.set_caret(true);
+        // 目标落在 max_lag 之内，避免限幅干扰比较
+        let m = mouse.step((100, 0), 0.016);
+        let c = caret.step((100, 0), 0.016);
+        assert!(m.0 > 0 && c.0 > 0);
+        assert!(c.0 > m.0 * 5, "跟光标应明显更硬：mouse={} caret={}", m.0, c.0);
+    }
+
+    #[test]
+    fn speed_reflects_motion() {
+        let mut s = Spring::new(20.0, 0.5, 180.0);
+        s.reset((0, 0));
+        s.step((100, 0), 0.016);
+        assert!(s.speed() > 0.0);
+        let (vx, _) = s.velocity();
+        assert!(vx > 0.0, "朝正方向移动时速度应为正");
+    }
+}

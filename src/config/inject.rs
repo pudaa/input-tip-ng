@@ -128,3 +128,72 @@ impl InjectRules {
         self.enabled
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(enabled: bool, extra: &[&str], exclude: &[&str], allow_all: bool) -> InjectRules {
+        InjectRules::new(
+            enabled,
+            extra.iter().map(|s| s.to_string()).collect(),
+            exclude.iter().map(|s| s.to_string()).collect(),
+            allow_all,
+        )
+    }
+
+    #[test]
+    fn disabled_short_circuits_everything() {
+        let r = rules(false, &["foo.exe"], &[], false);
+        assert_eq!(r.verdict("chrome.exe"), InjectVerdict::Disabled);
+        assert_eq!(r.verdict("foo.exe"), InjectVerdict::Disabled);
+        assert!(!r.verdict("chrome.exe").allowed());
+    }
+
+    #[test]
+    fn exclude_wins_over_builtin_and_custom() {
+        let r = rules(true, &["foo.exe"], &["chrome.exe", "foo.exe"], false);
+        assert_eq!(r.verdict("chrome.exe"), InjectVerdict::Excluded);
+        assert_eq!(r.verdict("foo.exe"), InjectVerdict::Excluded);
+    }
+
+    #[test]
+    fn verdicts_for_each_source() {
+        let r = rules(true, &["foo.exe"], &[], false);
+        assert_eq!(r.verdict("foo.exe"), InjectVerdict::Custom);
+        assert_eq!(r.verdict("chrome.exe"), InjectVerdict::Builtin);
+        assert_eq!(r.verdict("notepad.exe"), InjectVerdict::NotListed);
+    }
+
+    #[test]
+    fn process_names_match_case_insensitively() {
+        let r = rules(true, &["Foo.EXE"], &[], false);
+        assert_eq!(r.verdict("chrome.EXE"), InjectVerdict::Builtin);
+        assert_eq!(r.verdict("fOo.exe"), InjectVerdict::Custom);
+    }
+
+    #[test]
+    fn allow_all_still_respects_exclude() {
+        let r = rules(true, &[], &["chrome.exe"], true);
+        assert_eq!(r.verdict("anything.exe"), InjectVerdict::AllowAll);
+        assert_eq!(r.verdict("chrome.exe"), InjectVerdict::Excluded);
+    }
+
+    #[test]
+    fn allowed_matrix() {
+        assert!(InjectVerdict::Builtin.allowed());
+        assert!(InjectVerdict::Custom.allowed());
+        assert!(InjectVerdict::AllowAll.allowed());
+        assert!(!InjectVerdict::Excluded.allowed());
+        assert!(!InjectVerdict::NotListed.allowed());
+        assert!(!InjectVerdict::Disabled.allowed());
+    }
+
+    #[test]
+    fn allowed_list_is_union_minus_exclude() {
+        let r = rules(true, &["foo.exe", "CHROME.EXE"], &["chrome.exe"], false);
+        let list = r.allowed_list();
+        assert!(list.iter().any(|e| e == "foo.exe"));
+        // chrome.exe 在内置名单里，但被 exes_exclude 排除掉了
+        assert!(!list.iter().any(|e| e.eq_ignore_ascii_case("chrome.exe")));
+    }
+}

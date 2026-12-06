@@ -511,3 +511,36 @@ fn normalize_list(items: &[String]) -> Vec<String> {
     });
     out
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_list_trims_and_drops_empties() {
+        assert_eq!(split_list(" a.exe , b.exe ,, c.exe "), vec!["a.exe", "b.exe", "c.exe"]);
+        assert!(split_list("").is_empty());
+        assert!(split_list("   ,  , ").is_empty());
+    }
+
+    #[test]
+    fn normalize_list_dedups_case_insensitively_and_sorts() {
+        // 保留首次出现的写法（A.exe），重复项按大小写不敏感去掉，最后按小写排序
+        let items: Vec<String> = ["b.exe", " A.exe ", "a.EXE", "b.exe", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(normalize_list(&items), vec!["A.exe", "b.exe"]);
+    }
+
+    #[test]
+    fn normalize_then_split_is_stable() {
+        // 设置页写回再读一遍必须得到同一份列表（否则一拖滑块就「自己变了」）
+        let items: Vec<String> = ["Code.exe", "chrome.exe", " msedge.exe "]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let once = normalize_list(&items);
+        let twice = normalize_list(&split_list(&once.join(",")));
+        assert_eq!(once, twice);
+    }
+}

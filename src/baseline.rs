@@ -398,6 +398,9 @@ fn read_manifest(dir: &Path) -> Result<(String, f32, Vec<Row>), String> {
     Ok((font, size, rows))
 }
 
+/// 注意：这是 FNV-1a 的**变体**，prime 写成 `0x1000_0000_01b3`，而标准值是 `0x100000001b3`
+/// （多一位，实际等于 `0x1000000001b3`）。它只用来给快照与文件名加指纹，不参与任何外部协议，
+/// 所以一直没纠正；改动它会作废已提交的 `manifest.txt` 与已释放的 DLL 文件名，故保持原样。
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
@@ -409,6 +412,13 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// 32 位 BGRA（top-down）BMP，给人工核对用；不做底色合成
 fn write_bmp(path: &Path, pixels: &[u8], w: i32, h: i32) -> std::io::Result<()> {
+    std::fs::write(path, encode_bmp(pixels, w, h)?)
+}
+
+/// 把一帧 BGRA 像素编码成 BMP 字节（top-down、32 位、无压缩）。
+///
+/// 从 `write_bmp` 里抽出来是为了能单测：编码是纯函数，文件 IO 只剩一行。
+fn encode_bmp(pixels: &[u8], w: i32, h: i32) -> std::io::Result<Vec<u8>> {
     if w <= 0 || h <= 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "尺寸非法"));
     }
@@ -430,7 +440,7 @@ fn write_bmp(path: &Path, pixels: &[u8], w: i32, h: i32) -> std::io::Result<()> 
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(pixels);
-    std::fs::write(path, out)
+    Ok(out)
 }
 
 /// 从 32 位 BMP 里取像素段（只认我们自己写出来的那种）
@@ -443,6 +453,72 @@ fn bmp_pixels(bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(bytes[offset..].to_vec())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px() -> Vec<u8> {
+        // 2x2 的 BGRA：四块不同颜色，翻转/错位一眼能看出
+        vec![
+            0, 0, 255, 255, // 红
+            0, 255, 0, 255, // 绿
+            255, 0, 0, 255, // 蓝
+            255, 255, 255, 255, // 白
+        ]
+    }
+
+    #[test]
+    fn encode_writes_a_top_down_32bpp_header() {
+        let pixels = px();
+        let out = encode_bmp(&pixels, 2, 2).expect("应当编码成功");
+        assert_eq!(&out[0..2], b"BM");
+        assert_eq!(out.len(), 54 + pixels.len());
+        let u32_at = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+        assert_eq!(u32_at(2), (54 + pixels.len()) as u32, "文件大小");
+        assert_eq!(u32_at(10), 54, "像素起始偏移");
+        assert_eq!(u32_at(14), 40, "BITMAPINFOHEADER 大小");
+        assert_eq!(u32_at(18), 2, "宽度");
+        assert_eq!(i32::from_le_bytes(out[22..26].try_into().unwrap()), -2, "负高度表示 top-down");
+        assert_eq!(u16::from_le_bytes(out[26..28].try_into().unwrap()), 1, "planes");
+        assert_eq!(u16::from_le_bytes(out[28..30].try_into().unwrap()), 32, "位深");
+        assert_eq!(u32_at(30), 0, "无压缩");
+        assert_eq!(u32_at(34), pixels.len() as u32, "像素数据大小");
+    }
+
+    #[test]
+    fn encode_then_decode_round_trips_pixels() {
+        // `--baseline-check` 靠这条路径读回快照，编码与解码必须严格互逆
+        let pixels = px();
+        let out = encode_bmp(&pixels, 2, 2).unwrap();
+        assert_eq!(bmp_pixels(&out), Some(pixels));
+    }
+
+    #[test]
+    fn encode_rejects_non_positive_size() {
+        assert!(encode_bmp(&[], 0, 2).is_err());
+        assert!(encode_bmp(&[], 2, 0).is_err());
+        assert!(encode_bmp(&[], -1, 2).is_err());
+    }
+
+    #[test]
+    fn bmp_pixels_rejects_foreign_input() {
+        assert_eq!(bmp_pixels(b"not a bmp at all"), None);
+        // 头里有 BM，但像素偏移越界
+        let mut fake = vec![0u8; 54];
+        fake[0..2].copy_from_slice(b"BM");
+        fake[10..14].copy_from_slice(&100u32.to_le_bytes());
+        assert_eq!(bmp_pixels(&fake), None);
+    }
+
+    #[test]
+    fn fnv1a_pins_the_current_variant() {
+        // 空串只走 offset basis，与标准 FNV-1a 一致
+        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
+        // 非空值受那个非标准 prime 影响，与标准向量 0xaf63dc4c8601ec8c 不同。
+        // 这里钉住的是「当前实现」，改算法会同时让已提交的 manifest 全部失效。
+        assert_eq!(fnv1a(b"a"), 0xaf74_d84c_8601_ec8c);
+    }
 }
 
 /// 图片皮肤的探针素材：16x12 的四象限色块（24 位 BMP，WIC 能直接读）。
