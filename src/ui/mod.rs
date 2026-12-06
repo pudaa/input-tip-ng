@@ -19,6 +19,7 @@ pub(crate) mod layout;
 pub(crate) mod pages;
 pub(crate) mod picker;
 mod action;
+mod chrome;
 pub(crate) mod theme;
 
 use windows::core::PCWSTR;
@@ -46,6 +47,7 @@ use crate::ui::layout::{R, Target};
 pub(crate) use picker::picker_panel;
 use picker::{picker_click, picker_max_scroll, picker_move, Picker};
 use action::{activate, apply_slider, apply_task_result, commit_edit, cursor_kind, hit_test, mark_dirty};
+use chrome::paint_window;
 
 pub(crate) const CLASS_NAME: &str = "InputTipNgSettings";
 
@@ -194,96 +196,6 @@ pub(crate) fn invalidate_row(hwnd: HWND, state: &State, row: usize) {
     }
 }
 
-fn paint_window(hwnd: HWND, state: &mut State) {
-    unsafe {
-        let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
-        let hdc = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-        let (w_px, h_px) = client_size(hwnd);
-        let dpi = dpi_of(hwnd);
-        if gfx::begin(hdc, w_px, h_px, dpi) {
-            gfx::clear(theme::BG);
-            paint_title(state);
-            paint_nav(state);
-            draw::page_title(state);
-            let area = content_area();
-            gfx::push_clip(area.l, area.t, theme::WINDOW_W, theme::WINDOW_H);
-            let rows = rows_of(state);
-            let lay = layout::compute(&rows, &state.cfg, theme::WINDOW_W);
-            draw::content(state, &rows, &lay, area, state.hover);
-            gfx::pop_clip();
-            if state.picker.is_some() {
-                draw::picker(state);
-            }
-            paint_border();
-            gfx::end();
-        }
-        let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
-    }
-}
-
-/// 窗口外框。最后画，压在标题栏与内容之上，避免被它们盖掉一截。
-fn paint_border() {
-    let (w, h) = (theme::WINDOW_W, theme::WINDOW_H);
-    gfx::stroke_round(
-        0.5,
-        0.5,
-        w - 0.5,
-        h - 0.5,
-        theme::WINDOW_RADIUS,
-        theme::BORDER,
-        1.0,
-    );
-    // 标题栏底部一条分隔线：标题栏和内容区同底色，需要一道线才分得开
-    gfx::fill_rect(0.0, theme::TITLE_H - 0.5, w, theme::TITLE_H, theme::LINE);
-}
-
-fn paint_title(state: &State) {
-    gfx::fill_rect(0.0, 0.0, theme::WINDOW_W, theme::TITLE_H, theme::BG);
-    gfx::text(
-        "input-tip-ng",
-        theme::NAV_INSET + 10.0,
-        0.0,
-        theme::NAV_W,
-        theme::TITLE_H,
-        theme::FS_TITLE,
-        500,
-        theme::TEXT,
-        gfx::HAlign::Left,
-        gfx::VAlign::Middle,
-    );
-    for (close, icon) in [(false, "minus"), (true, "x")] {
-        let r = title_btn_rect(close);
-        let hot = if close {
-            state.hover == Some(Target::TitleClose)
-        } else {
-            state.hover == Some(Target::TitleMin)
-        };
-        if hot {
-            let bg = if close { theme::CLOSE_HOVER } else { theme::NAV_HOVER };
-            gfx::fill_rect(r.l, r.t, r.r, r.b, bg);
-        }
-        let color = if hot && close { theme::ON_ACCENT } else { theme::MUTED };
-        gfx::icon(icon, r.l + (r.w() - 13.0) / 2.0, (theme::TITLE_H - 13.0) / 2.0, 13.0, color);
-    }
-}
-
-fn paint_nav(state: &State) {
-    gfx::fill_rect(0.0, theme::TITLE_H, theme::NAV_W, theme::WINDOW_H, theme::NAV_BG);
-    for (i, (icon, label)) in NAV.iter().enumerate() {
-        let r = nav_item_rect(i);
-        let selected = i == state.page;
-        let hot = state.hover == Some(Target::Nav(i));
-        if selected {
-            gfx::fill_round(r.l, r.t, r.r, r.b, 7.0, theme::NAV_SELECTED);
-        } else if hot {
-            gfx::fill_round(r.l, r.t, r.r, r.b, 7.0, theme::NAV_HOVER);
-        }
-        let tc = if selected { theme::TEXT } else { theme::MUTED };
-        gfx::icon(icon, r.l + 11.0, r.t + (r.h() - theme::NAV_ICON) / 2.0, theme::NAV_ICON, tc);
-        gfx::text(label, r.l + 38.0, r.t, r.r, r.b, theme::FS_LABEL,
-            if selected { 600 } else { 400 }, tc, gfx::HAlign::Left, gfx::VAlign::Middle);
-    }
-}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
