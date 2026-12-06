@@ -531,6 +531,7 @@ src/
   skin/          皮肤：把内容变成一帧像素（chip / dot / image / robot / robot_draw）
   present/       呈现：置顶分层窗口、淡入淡出、交叉淡化、贴图
   ui/            设置窗口，全部自绘：theme（唯一色源）/ gfx（全缓存）/ icons / layout / draw / edit / pages
+                 / picker（选程序浮层）
   autostart.rs   开机自启：计划任务 COM / Run 键 / 自检自愈
   baseline.rs    像素基线：渲染快照与逐字节比对
   bot.rs         外部控制：命名管道 \\.\pipe\input-tip-ng-bot
