@@ -18,9 +18,8 @@ pub(crate) mod icons;
 pub(crate) mod layout;
 pub(crate) mod pages;
 pub(crate) mod picker;
+mod action;
 pub(crate) mod theme;
-
-use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -32,9 +31,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HCURSOR, HTCAPTION, HTCLIENT, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
+    IDC_HAND, IDC_IBEAM, IDC_SIZEWE, KillTimer, LoadCursorW, MSG, PostQuitMessage,
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_MINIMIZE, SW_SHOW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     WM_APP, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_SYSCOMMAND,
     WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_POPUP,
@@ -45,7 +44,8 @@ use crate::ui::layout::{R, Target};
 
 // 浮层给 draw 用（画它）与消息循环用（点它/滚它）；`rows_of` 也要给它读当前行
 pub(crate) use picker::picker_panel;
-use picker::{open_picker, picker_click, picker_max_scroll, picker_move, Picker};
+use picker::{picker_click, picker_max_scroll, picker_move, Picker};
+use action::{activate, apply_slider, apply_task_result, commit_edit, cursor_kind, hit_test, mark_dirty};
 
 pub(crate) const CLASS_NAME: &str = "InputTipNgSettings";
 
@@ -60,11 +60,8 @@ pub(crate) const NAV: &[(&str, &str)] = &[
     ("info", "关于"),
 ];
 
-const TIMER_SAVE: usize = 1;
-const WM_TASK_DONE: u32 = WM_APP + 1;
-
-/// 后台任务结果（自启安装/卸载）
-static TASK: Mutex<Option<Result<crate::autostart::Method, String>>> = Mutex::new(None);
+pub(crate) const TIMER_SAVE: usize = 1;
+pub(crate) const WM_TASK_DONE: u32 = WM_APP + 1;
 
 pub(crate) struct State {
     pub(crate) page: usize,
@@ -114,12 +111,12 @@ fn cursors() -> Option<[HCURSOR; 4]> {
 
 // ---------------------------------------------------------------- 几何
 
-fn scale_of(hwnd: HWND) -> f32 {
+pub(crate) fn scale_of(hwnd: HWND) -> f32 {
     dpi_of(hwnd) as f32 / 96.0
 }
 
 /// 内容区（窗口坐标 DIP）
-fn content_area() -> R {
+pub(crate) fn content_area() -> R {
     R::new(
         theme::NAV_W,
         theme::TITLE_H + theme::PAGE_HEAD_H,
@@ -137,12 +134,12 @@ fn lay_of(state: &State) -> layout::Layout {
     layout::compute(&rows, &state.cfg, theme::WINDOW_W)
 }
 
-fn nav_item_rect(i: usize) -> R {
+pub(crate) fn nav_item_rect(i: usize) -> R {
     let top = theme::TITLE_H + theme::NAV_TOP + i as f32 * theme::NAV_ITEM_H;
     R::new(theme::NAV_INSET, top, theme::NAV_W - theme::NAV_INSET, top + theme::NAV_ITEM_H - 4.0)
 }
 
-fn title_btn_rect(close: bool) -> R {
+pub(crate) fn title_btn_rect(close: bool) -> R {
     let w = theme::WINDOW_W;
     let l = if close { w - theme::TITLE_BTN_W } else { w - theme::TITLE_BTN_W * 2.0 };
     R::new(l, 0.0, l + theme::TITLE_BTN_W, theme::TITLE_H)
@@ -158,349 +155,17 @@ fn clamp_scroll(state: &mut State) {
     state.scroll = state.scroll.clamp(0.0, max);
 }
 
-fn hit_test(state: &State, x: f32, y: f32) -> Option<Target> {
-    if y < theme::TITLE_H {
-        if title_btn_rect(true).contains(x, y) {
-            return Some(Target::TitleClose);
-        }
-        if title_btn_rect(false).contains(x, y) {
-            return Some(Target::TitleMin);
-        }
-        return None;
-    }
-    if x < theme::NAV_W {
-        for i in 0..NAV.len() {
-            if nav_item_rect(i).contains(x, y) {
-                return Some(Target::Nav(i));
-            }
-        }
-        return None;
-    }
-    let area = content_area();
-    if !area.contains(x, y) {
-        return None;
-    }
-    let content_y = y - area.t + state.scroll;
-    let rows = rows_of(state);
-    let lay = layout::compute(&rows, &state.cfg, theme::WINDOW_W);
-    layout::hit(&rows, &lay, &state.cfg, x, content_y)
-}
 
-fn cursor_kind(state: &State, x: f32, y: f32) -> usize {
-    if y < theme::TITLE_H && !title_btn_rect(false).contains(x, y) && !title_btn_rect(true).contains(x, y) {
-        return 0;
-    }
-    match hit_test(state, x, y) {
-        Some(Target::Nav(_)) | Some(Target::TitleMin) | Some(Target::TitleClose)
-        | Some(Target::Toggle(_)) | Some(Target::Seg(_, _)) | Some(Target::Swatch(_, _))
-        | Some(Target::Button(_)) | Some(Target::ListAdd(_)) | Some(Target::ListDel(_, _)) => 1,
-        Some(Target::Slider(_)) => 3,
-        Some(Target::Field(_)) => 2,
-        None => 0,
-    }
-}
 
-// ---------------------------------------------------------------- 配置写入
 
-/// 记录改动并落盘。
-///
-/// 为什么不只挂定时器：实测定时器这条路没把值写进磁盘，界面显示改了、配置文件还是旧值。
-/// 这里改成「能用就立刻写」——相隔 150ms 以上直接写盘（一次点击就一定落盘），
-/// 只有拖滑块那种连续变更才退回定时器合并，且抬起鼠标时再补一次。
-fn mark_dirty(hwnd: HWND, state: &mut State) {
-    state.dirty = true;
-    let now = std::time::Instant::now();
-    let due = match state.last_save {
-        None => true,
-        Some(t) => now.duration_since(t).as_millis() >= 150,
-    };
-    if due {
-        match state.cfg.save() {
-            Ok(()) => {
-                state.note = None;
-            }
-            Err(e) => {
-                // 保存失败必须让人看见：界面显示改了、文件没变是最难排查的一类问题
-                state.note = Some(format!("保存失败：{e}（{}）", state.cfg.path.display()));
-                crate::log::error("ui", &format!("配置落盘失败 path={:?} err={e}", state.cfg.path));
-            }
-        }
-        state.last_save = Some(now);
-        state.dirty = false;
-    } else {
-        unsafe {
-            let _ = SetTimer(Some(hwnd), TIMER_SAVE, 200, None);
-        }
-    }
-}
 
-fn set_ini(state: &mut State, section: &str, key: &str, value: &str) {
-    state.cfg.ini.set(section, key, value);
-}
 
-fn set_num(state: &mut State, section: &str, key: &str, value: f32, decimals: u8) {
-    let text = format!("{value:.*}", decimals as usize);
-    set_ini(state, section, key, &text);
-}
-
-// ---------------------------------------------------------------- 交互
-
-/// 把正在编辑的内容写回配置
-fn commit_edit(state: &mut State) {
-    let Some((row, text, backup)) = state.edit.close() else { return };
-    let rows = rows_of(state);
-    let Some(r) = rows.get(row) else { return };
-    let (section, key, control) = (r.section, r.key.clone(), match &r.control {
-        pages::Control::StateRow { text_key } => Some(*text_key),
-        _ => None,
-    });
-    match control {
-        Some(text_key) => set_ini(state, "symbol", text_key, &text),
-        None => {
-            let _ = backup;
-            set_ini(state, section, &key, &text);
-        }
-    }
-    state.dirty = true;
-}
-
-fn open_edit(state: &mut State, hwnd: HWND, row: usize) {
-    let rows = rows_of(state);
-    let Some(r) = rows.get(row) else { return };
-    let lay = layout::compute(&rows, &state.cfg, theme::WINDOW_W);
-    let Some(geo) = lay.rows.iter().find(|g| g.row == row) else { return };
-    let area = content_area();
-    let s = scale_of(hwnd);
-    let mut ctrl = geo.ctrl;
-    ctrl.t = area.t + geo.top - state.scroll;
-    ctrl.b = ctrl.t + theme::FIELD_H;
-    ctrl.t += (theme::ROW_H - theme::FIELD_H) / 2.0 - 4.0;
-    ctrl.b = ctrl.t + theme::FIELD_H;
-    let field = match &r.control {
-        pages::Control::StateRow { .. } => R::new(ctrl.l, ctrl.t, ctrl.l + 96.0, ctrl.b),
-        _ => R::new(ctrl.l, ctrl.t, ctrl.r, ctrl.b),
-    };
-    let current = match &r.control {
-        pages::Control::StateRow { text_key } => {
-            state.cfg.ini.get("symbol", text_key).unwrap_or("").to_string()
-        }
-        _ => r.value(&state.cfg),
-    };
-    // EDIT 内缩一圈，让父窗口画的圆角描边露在外面
-    let px = R::new(field.l * s + 3.0, field.t * s + 4.0, field.r * s - 3.0, field.b * s - 3.0);
-    state.edit.open(hwnd, px, &current, row, dpi_of(hwnd));
-}
-
-fn apply_slider(hwnd: HWND, state: &mut State, row: usize, x: f32) {
-    let rows = rows_of(state);
-    let Some(r) = rows.get(row) else { return };
-    let pages::Control::Slider { min, max, step, decimals } = r.control else { return };
-    let lay = layout::compute(&rows, &state.cfg, theme::WINDOW_W);
-    let Some(geo) = lay.rows.iter().find(|g| g.row == row) else { return };
-    let track = layout::slider_track(geo.ctrl);
-    let ratio = ((x - track.l) / track.w().max(1.0)).clamp(0.0, 1.0);
-    let raw = min + (max - min) * ratio;
-    let stepped = ((raw / step.max(0.001)).round() * step.max(0.001)).clamp(min, max);
-    let (section, key) = (r.section, r.key.clone());
-    // 值没变就不要重绘（步进比鼠标细时，很多次移动其实落在同一档上）
-    let before = state.cfg.effective(section, &key).unwrap_or_default();
-    set_num(state, section, &key, stepped, decimals);
-    let after = state.cfg.effective(section, &key).unwrap_or_default();
-    mark_dirty(hwnd, state);
-    if before != after {
-        invalidate_row(hwnd, state, row);
-    }
-}
-
-fn run_action(hwnd: HWND, state: &mut State, action: pages::Action) {
-    match action {
-        pages::Action::Preview => {
-            if let Ok(exe) = std::env::current_exe() {
-                let _ = std::process::Command::new(exe)
-                    .arg("--preview")
-                    .arg("CN")
-                    .env("ITNG_PREVIEW_MS", "3000")
-                    .spawn();
-            }
-        }
-        pages::Action::OpenConfig => {
-            let path = state.cfg.path.clone();
-            let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
-        }
-        pages::Action::OpenLogs => {
-            let _ = std::process::Command::new("explorer.exe").arg(crate::log::log_dir()).spawn();
-        }
-        pages::Action::OpenSkinsDir => {
-            let dir = crate::config::skins_root();
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
-        }
-        pages::Action::RefreshSkins => {
-            state.note = Some("已重新扫描皮肤目录".to_string());
-            state.page = state.page;
-        }
-        pages::Action::PickImageDir => {
-            if let Some(dir) = pick_folder() {
-                set_ini(state, "symbol", "image_dir", &dir);
-                state.dirty = true;
-            }
-        }
-    }
-    invalidate(hwnd);
-}
-
-fn pick_folder() -> Option<String> {
-    use windows::core::{Interface, HSTRING};
-    use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{
-        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
-    };
-    unsafe {
-        let dialog: IFileOpenDialog = windows::Win32::System::Com::CoCreateInstance(
-            &FileOpenDialog,
-            None,
-            windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
-        )
-        .ok()?;
-        let mut options = dialog.GetOptions().ok()?;
-        options |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM;
-        dialog.SetOptions(options).ok()?;
-        dialog.Show(None).ok()?;
-        let item = dialog.GetResult().ok()?;
-        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let path = name.to_string().ok()?;
-        CoTaskMemFree(Some(name.0 as *const core::ffi::c_void));
-        Some(path)
-    }
-}
-
-fn toggle_autostart(hwnd: HWND, state: &mut State) {
-    let want = !state.cfg.autostart_enabled();
-    let exe = crate::autostart::current_exe();
-    let delay = state.cfg.autostart_delay_secs();
-    state.note = Some(if want { "正在登记开机自启…".into() } else { "正在取消开机自启…".into() });
-    invalidate(hwnd);
-    // 计划任务 COM 调用可能耗时，绝不能卡 UI 线程。
-    // HWND 不是 Send，跨线程只传句柄值。
-    let raw = hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let result = if want {
-            crate::autostart::install(&exe, delay).map_err(|e| e.to_string())
-        } else {
-            crate::autostart::uninstall();
-            Ok(crate::autostart::Method::Task)
-        };
-        if let Ok(mut slot) = TASK.lock() {
-            *slot = Some(result);
-        }
-        unsafe {
-            let target = HWND(raw as *mut core::ffi::c_void);
-            let _ = PostMessageW(Some(target), WM_TASK_DONE, WPARAM(0), LPARAM(0));
-        }
-    });
-}
-
-fn apply_task_result(state: &mut State) {
-    let Ok(mut slot) = TASK.lock() else { return };
-    let Some(result) = slot.take() else { return };
-    match result {
-        Ok(method) => {
-            let want = state.cfg.autostart_enabled();
-            state.cfg.set_autostart(want, method.as_str());
-            let _ = state.cfg.save();
-            state.dirty = false;
-            state.note = None;
-            crate::log::info("autostart", "设置页已更新开机自启");
-        }
-        Err(e) => {
-            state.note = Some(format!("自启设置失败：{e}"));
-            crate::log::error("autostart", &format!("设置页设置自启失败: {e}"));
-        }
-    }
-    state.autostart = Some(crate::autostart::status(&state.cfg));
-}
-
-fn activate(hwnd: HWND, state: &mut State, target: Target) {
-    match target {
-        Target::Nav(page) => {
-            if state.page != page {
-                state.page = page;
-                state.scroll = 0.0;
-                invalidate(hwnd);
-            }
-        }
-        Target::TitleClose => unsafe {
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-        },
-        Target::TitleMin => unsafe {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-        },
-        Target::Toggle(row) => {
-            let rows = rows_of(state);
-            let Some(r) = rows.get(row) else { return };
-            if r.section == "autostart" {
-                toggle_autostart(hwnd, state);
-                return;
-            }
-            let (section, key) = (r.section, r.key.clone());
-            let now = r.value(&state.cfg).eq_ignore_ascii_case("true");
-            set_ini(state, section, &key, if now { "false" } else { "true" });
-            mark_dirty(hwnd, state);
-            invalidate(hwnd);
-        }
-        Target::Seg(row, opt) => {
-            let rows = rows_of(state);
-            let Some(r) = rows.get(row) else { return };
-            let pages::Control::Choice { options } = &r.control else { return };
-            let Some((value, _)) = options.get(opt) else { return };
-            let (section, key, value) = (r.section, r.key.clone(), value.clone());
-            set_ini(state, section, &key, &value);
-            mark_dirty(hwnd, state);
-            invalidate(hwnd);
-        }
-        Target::Swatch(row, sw) => {
-            let rows = rows_of(state);
-            let Some(r) = rows.get(row) else { return };
-            let Some(rgb) = pages::SWATCHES.get(sw) else { return };
-            let value = format!("0x{rgb:06X}");
-            let (section, key) = (r.section, r.key.clone());
-            set_ini(state, section, &key, &value);
-            mark_dirty(hwnd, state);
-            invalidate(hwnd);
-        }
-        Target::Button(row) => {
-            let rows = rows_of(state);
-            if let Some(r) = rows.get(row) {
-                if let pages::Control::Button { action, .. } = &r.control {
-                    let action = *action;
-                    run_action(hwnd, state, action);
-                }
-            }
-        }
-        Target::Field(row) => open_edit(state, hwnd, row),
-        Target::ListDel(row, index) => {
-            let rows = rows_of(state);
-            let Some(r) = rows.get(row) else { return };
-            let pages::Control::List { source } = &r.control else { return };
-            let (s, k) = source.key();
-            let mut items = state.cfg.list(s, k);
-            if index < items.len() {
-                items.remove(index);
-            }
-            state.cfg.set_list(s, k, &items);
-            mark_dirty(hwnd, state);
-            invalidate(hwnd);
-        }
-        Target::ListAdd(row) => open_picker(state, row),
-        Target::Slider(_) | Target::TitleMin | Target::TitleClose => {}
-    }
-}
 
 
 
 // ---------------------------------------------------------------- 消息
 
-fn invalidate(hwnd: HWND) {
+pub(crate) fn invalidate(hwnd: HWND) {
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
@@ -508,7 +173,7 @@ fn invalidate(hwnd: HWND) {
 
 /// 只重绘某一行。拖滑块时整窗重绘一次要 13ms（release 实测），
 /// 一棵树只动一个旋钮，没必要把整屏重新刷一遍。
-fn invalidate_row(hwnd: HWND, state: &State, row: usize) {
+pub(crate) fn invalidate_row(hwnd: HWND, state: &State, row: usize) {
     let rows = rows_of(state);
     let lay = layout::compute(&rows, &state.cfg, theme::WINDOW_W);
     let Some(geo) = lay.rows.iter().find(|g| g.row == row) else {
