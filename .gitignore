@@ -19,6 +19,8 @@
 
 # 部署备份（tools/build.ps1 统一放这里，只留最近 5 份）
 /.backup/
+# 手工分发用的带版本号副本（构建产物，不入库）
+/dist/
 # 早期手工部署散落的备份与坏构建
 /input-tip-ng.exe.broken-*
 /preview-base/
