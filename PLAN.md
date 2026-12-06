@@ -760,6 +760,10 @@ skin 注册表与 `[symbol] skin=` 之外的皮肤包。Signal 里 Event 一类�
   子构建失败而旧 DLL 还在时沿用旧 DLL 并告警，不再写空文件。
 - `build.ps1` 的中转目录改到**仓库所在盘的根**（`D:\input-tip-ng-stage`）：同卷 Move 保留
   Medium 标签；%TEMP% 与仓库不同卷，Move 退化成复制，又被仓库根的 Low 标签盖回去。
+  > **2026-12-06 更新：这条已作废。** Low 标签已用管理员 PowerShell 改回 Medium（仓库根、`target`、
+  > 已有产物、新文件全部实测 Medium），中转逻辑（`Place-Medium` 与盘根目录）已从 `build.ps1` 删除，
+  > 改成复制后由 `Place-File` 直接检查标签。另：当时「工具会话是 Low 完整性」的归因不准 ——
+  > 实测会话 token 就是 Medium，低的是**仓库目录里的 exe 继承了 Low 标签**。见 `docs/build.md`。
 - 编辑工具会**保留源文件 mtime**，cargo 因此认为“已是最新”（`Finished in 0.08s` 但 exe 没变）。
   改完源码要 `touch` 或删掉 `target` 再构建。
 

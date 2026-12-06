@@ -87,7 +87,7 @@ RUSTUP_DIST_SERVER=https://rsproxy.cn rustup target add i686-pc-windows-msvc
 ```
 
 构建脚本把钩子编到 `target\hookbuild\<三元组>\`（独立的 target 目录，避免和外层 cargo
-抢 `target/` 的锁）。以前放 `%TEMP%`，但工具会话是低完整性时子构建会在那里 `拒绝访问`，
+抢 `target/` 的锁）。以前放 `%TEMP%`，但低完整性进程写不进 Medium 的 `%TEMP%`（子构建直接 `拒绝访问`），
 失败还被静默当成空 DLL 嵌进 exe —— 现在放在 `target/` 下；子构建失败而旧 DLL 还在时会
 沿用它并在构建输出里告警，不再写出一个注入全废的 exe。
 
@@ -103,11 +103,12 @@ pwsh -File tools\build.ps1 -NoStart # 只构建部署，不启动
 ```
 
 它依次做：`cargo build --release` → `--exit` 通知旧实例退出（等不到就强杀）→ 备份到 `.backup/`
-（只留最近 5 份）→ 经盘根中转目录同卷 Move 到仓库根并校验哈希 → 检查完整性标签 → 启动 `--autostart`。
+（只留最近 5 份）→ 直接复制到仓库根并校验哈希 → 复查完整性标签（是 Low 就停下并打印修复命令）→ 启动 `--autostart`。
 
-**手工复制会踩的坑**：仓库或 `D:\Codes` 被沙箱打过 Low 完整性标签时，复制进去的 exe 会继承成 Low，
-启动后写不进 %LOCALAPPDATA%（日志、配置、钩子 DLL 全部静默失败，看着「进程起来了」其实什么都没生效）。
-脚本走「盘根中转 + 同卷 Move」，标签跟着文件走。细节与修复命令见 [docs/build.md](docs/build.md)。
+**手工复制会踩的坑**：仓库被沙箱打过 Low 完整性标签时，复制进去的 exe 会继承成 Low，启动后写不进
+%LOCALAPPDATA%（日志、配置、钩子 DLL 全部静默失败，看着「进程起来了」其实什么都没生效）。
+12-06 已把整棵树改回 Medium，脚本不再绕路，改为复制后用 `Place-File` 直接查标签；哪天又被污染，
+会在部署那一步失败并打印修复命令，而不是部署一个写不进日志的 exe。细节见 [docs/build.md](docs/build.md)。
 
 ## 命令行
 
