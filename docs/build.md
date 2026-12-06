@@ -43,10 +43,19 @@ pwsh -File tools\build.ps1 -NoStart
 于是 `target/`、`%TEMP%` 里由低完整性会话新建的东西也一律变 Low。低完整性进程拉高标签需要
 `SeRelabelPrivilege`（管理员），普通令牌执行 `icacls /setintegritylevel` 会 `拒绝访问`。
 
-**2026-12-06 复测（标签状态已经变了，先测再判断）**：`D:\` 与 `D:\Codes` 都已无强制完整性标签，
-只有仓库根 `D:\Codes\input-tip-ng` 自己还带 `Mandatory Label\Low ...(OI)`（只继承到文件、不继承到子目录），
-于是 `target\release`（其中建的文件）仍是 Low，而 `.tmp` 是 Medium —— 这正是「Low 进程往 `.tmp`、`%TEMP%`
-写东西报拒绝访问」的原因。所以中转这一步现在仍然必要，别因为 `D:\Codes` 没标签就删掉它。
+**2026-12-06 复测（实测值；别照 12-02 的结论想当然）**：
+
+| 路径 | 实测标签 |
+| --- | --- |
+| `D:\`、`D:\Codes` | 无（Medium） |
+| `D:\Codes\input-tip-ng`（仓库根） | `Low:(OI)(CI)(NW)`，会继承给子目录与文件 |
+| `target`、`target\release` | `Low:(I)(OI)(CI)(NW)` |
+| `target\release\input-tip-ng.exe` | `Low:(I)(NW)` |
+| `.tmp` | 无（Medium）—— 建得比标签早，没继承到 |
+
+也就是说：`D:\Codes` 上的标签已经没了，现在只挂在仓库根；但 `cargo` 产物照样继承成 Low，
+而 `.tmp` 与 `%TEMP%` 是 Medium —— Low 进程往后者写就是「拒绝访问」。所以中转这一步仍然必要，
+别因为 `D:\Codes` 没标签就删掉它。`NW` 是 no-write-up：比 Low 更低完整性的主体不能往这里写。
 
 所以 `build.ps1` 不再依赖「target\release 是 Medium」这个前提：它把 exe 复制到**仓库所在盘的根**
 （`D:\input-tip-ng-stage`，盘根默认是 Medium）再 `Move-Item` 进仓库。跨目录**同卷** Move 不会
@@ -59,14 +68,21 @@ pwsh -File tools\build.ps1 -NoStart
 icacls "D:\Codes\input-tip-ng\input-tip-ng.exe" | Select-String "Mandatory"
 ```
 
-修复（需要**管理员** PowerShell，一次就够）：
+修复（需要**管理员** PowerShell；普通会话执行会 `拒绝访问`）：
 
 ```powershell
-# 1. 把目录的默认完整性改回 Medium，之后新建的文件都正常
-icacls "D:\Codes\input-tip-ng" /setintegritylevel (OI)(CI)Medium
-# 2. 已经打上 Low 的旧文件单独修（目录级改动不影响已有文件）
-icacls "D:\Codes\input-tip-ng\input-tip-ng.exe" /setintegritylevel Medium
+# 括号必须加引号：PowerShell 会把 (OI) 当成子表达式报「术语 'OI' 不会被识别」，cmd 才不用引号
+icacls "D:\Codes\input-tip-ng" /setintegritylevel "(OI)(CI)Medium"
+
+# 上面那条只改目录的默认值，已有的子目录与文件不受影响，递归补一次
+icacls "D:\Codes\input-tip-ng" /T /C /setintegritylevel Medium
+
+# 验证：应当再也看不到 "Low"
+icacls "D:\Codes\input-tip-ng" | Select-String "Mandatory"
 ```
+
+改完之后 `cargo build` 的产物直接就是 Medium，`build.ps1` 里的中转（`Place-Medium`）与
+`D:\input-tip-ng-stage` 都可以删掉 —— 那一整段就是为了绕开这个标签而存在的。
 
 ## 目录约定
 
