@@ -29,7 +29,7 @@ pwsh -File tools\build.ps1 -NoStart
 1. `cargo build --release`（`build.rs` 会把 `hook` 编成 DLL 内嵌进 exe）
 2. `--exit` 通知运行中的实例退出，等不到就强杀（否则 exe 被占用，复制必失败）
 3. 把现有 `input-tip-ng.exe` 复制到 `.backup/input-tip-ng-<时间戳>.exe`
-4. 经盘根中转目录 `D:\input-tip-ng-stage` 复制到根目录（同卷 Move 才保得住 Medium 标签），并**校验哈希**
+4. 直接复制到根目录并**校验哈希**；`Place-File` 顺带把关完整性标签（见下节）
 5. 检查新 exe 的完整性标签，发现是 Low 就警告（见下）
 6. 启动 `--autostart`
 
@@ -53,14 +53,17 @@ pwsh -File tools\build.ps1 -NoStart
 | `target\release\input-tip-ng.exe` | `Low:(I)(NW)` |
 | `.tmp` | 无（Medium）—— 建得比标签早，没继承到 |
 
-也就是说：`D:\Codes` 上的标签已经没了，现在只挂在仓库根；但 `cargo` 产物照样继承成 Low，
-而 `.tmp` 与 `%TEMP%` 是 Medium —— Low 进程往后者写就是「拒绝访问」。所以中转这一步仍然必要，
-别因为 `D:\Codes` 没标签就删掉它。`NW` 是 no-write-up：比 Low 更低完整性的主体不能往这里写。
+也就是说：`D:\Codes` 上的标签已经没了，当时只挂在仓库根；但 `cargo` 产物照样继承成 Low，
+而 `.tmp` 与 `%TEMP%` 是 Medium —— Low 进程往后者写就是「拒绝访问」。`NW` 是 no-write-up：
+比 Low 更低完整性的主体不能往这里写。
 
-所以 `build.ps1` 不再依赖「target\release 是 Medium」这个前提：它把 exe 复制到**仓库所在盘的根**
-（`D:\input-tip-ng-stage`，盘根默认是 Medium）再 `Move-Item` 进仓库。跨目录**同卷** Move 不会
-重新应用继承，标签跟着文件走；如果中转放在 `%TEMP%`（另一块盘），Move 会退化成复制，又被仓库
-的 Low 标签盖回去 —— 这就是「部署出来仍是低完整性」的直接原因。
+**当天（12-06）就用下面的「修复」把整棵树改回了 Medium**：仓库根、`target`、已有产物、
+新复制进去的文件现在全是 `Medium`。于是当年那套「盘根中转 + 同卷 Move」
+（`D:\input-tip-ng-stage`）已从 `build.ps1` 删除 —— 它当初存在的唯一理由就是绕开这个标签，
+而且是**在仓库外**留一个没人记得来历的目录。
+
+现在脚本不绕路，改成复制后直接检查：目标文件若是 Low，`Place-File` 就在那一步失败并打印修复
+命令。宁可停在这里，也不要部署一个写不进日志、看起来却「启动成功」的 exe。
 
 检查：
 
@@ -81,8 +84,8 @@ icacls "D:\Codes\input-tip-ng" /T /C /setintegritylevel Medium
 icacls "D:\Codes\input-tip-ng" | Select-String "Mandatory"
 ```
 
-改完之后 `cargo build` 的产物直接就是 Medium，`build.ps1` 里的中转（`Place-Medium`）与
-`D:\input-tip-ng-stage` 都可以删掉 —— 那一整段就是为了绕开这个标签而存在的。
+改完之后 `cargo build` 的产物直接就是 Medium（12-06 已做过一遍，现在全树都是 Medium）。
+如果哪天又冒出来，按上面两条跑一次即可 —— 这次不用改脚本，`Place-File` 会先把你拦住。
 
 ## 目录约定
 
@@ -95,4 +98,3 @@ icacls "D:\Codes\input-tip-ng" | Select-String "Mandatory"
 | `.tmp/` | 临时探针脚本、测试页面 | 否 |
 | `input-tip-ng.exe` | 部署产物 | 否 |
 | `%LOCALAPPDATA%\input-tip-ng\` | 运行数据：config.ini、logs、bin（释放的钩子 DLL） | — |
-| `D:\input-tip-ng-stage\` | 部署中转目录（`build.ps1` 每次建、用完不删，见上节） | — |
