@@ -18,22 +18,21 @@ use windows::core::{HSTRING, Interface};
 use windows_numerics::{Matrix3x2, Vector2};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
     D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_ALIASED, D2D1CreateFactory, D2D1_DRAW_TEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
     ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
     IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -90,27 +89,15 @@ fn with_gfx<T>(f: impl FnOnce(&mut Gfx) -> T) -> Option<T> {
     GFX.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            unsafe {
-                let d2d = match D2D1CreateFactory::<ID2D1Factory>(
-                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                    None,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        crate::log::error("ui", &format!("创建设置页 D2D 工厂失败: {e}"));
-                        return None;
-                    }
-                };
-                let dwrite = match DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        crate::log::error("ui", &format!("创建设置页 DWrite 工厂失败: {e}"));
-                        return None;
-                    }
-                };
-                *slot = Some(Gfx { d2d, dwrite, surface: None });
-            }
+            // `create_factories` 自己处理 unsafe，这里不再需要包一层
+            let (d2d, dwrite) = match crate::d2d::create_factories() {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::log::error("ui", &e);
+                    return None;
+                }
+            };
+            *slot = Some(Gfx { d2d, dwrite, surface: None });
         }
         slot.as_mut().map(f)
     })
@@ -178,14 +165,8 @@ pub(crate) fn release() {
     GFX.with(|cell| *cell.borrow_mut() = None);
 }
 
-pub(crate) fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
-        g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
-        b: (rgb & 0xFF) as f32 / 255.0,
-        a: alpha,
-    }
-}
+// 与提示牌共用同一份换算（`crate::d2d`）：两边各自复制一份的话，颜色迟早会漂移。
+use crate::d2d::color;
 
 fn rect_f(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: l, top: t, right: r, bottom: b }

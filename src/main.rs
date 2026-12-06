@@ -19,6 +19,7 @@ mod bot;
 mod caret;
 mod cli;
 mod config;
+mod d2d;
 mod icon;
 mod ime;
 mod inject;

@@ -11,17 +11,14 @@ use std::cell::RefCell;
 
 use windows::core::{HSTRING, Interface};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
-};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
-    ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -188,27 +185,15 @@ pub fn with_ctx<T>(f: impl FnOnce(&mut Ctx) -> T) -> Option<T> {
     CTX.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            unsafe {
-                let d2d = match D2D1CreateFactory::<ID2D1Factory>(
-                    D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                    None,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        crate::log::error("paint", &format!("创建 Direct2D 工厂失败: {e}"));
-                        return None;
-                    }
-                };
-                let dwrite = match DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        crate::log::error("paint", &format!("创建 DirectWrite 工厂失败: {e}"));
-                        return None;
-                    }
-                };
-                *slot = Some(Ctx { d2d, dwrite, format: None, canvas: None });
-            }
+            // `create_factories` 自己处理 unsafe，这里不再需要包一层
+            let (d2d, dwrite) = match crate::d2d::create_factories() {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::log::error("paint", &e);
+                    return None;
+                }
+            };
+            *slot = Some(Ctx { d2d, dwrite, format: None, canvas: None });
         }
         slot.as_mut().map(f)
     })
@@ -248,18 +233,9 @@ pub fn text_format(ctx: &mut Ctx, face: &str, size: f32, weight: i32) -> Option<
     ctx.format.as_ref().map(|c| c.format.clone())
 }
 
-pub fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((rgb >> 16) & 0xFF) as f32 / 255.0,
-        g: ((rgb >> 8) & 0xFF) as f32 / 255.0,
-        b: (rgb & 0xFF) as f32 / 255.0,
-        a: alpha,
-    }
-}
-
-pub fn text16(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
-}
+// 颜色与宽字符换算已经收到 `crate::d2d`：两个绘制栈共用同一份，避免颜色/编码漂移。
+// 这里重导出，`skin::chip` 等既有调用点（`paint::color` / `paint::text16`）不用改。
+pub use crate::d2d::{color, text16};
 
 /// 放掉工厂与画布。理由见 `present::release`。
 pub fn release() {

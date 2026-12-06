@@ -536,6 +536,7 @@ src/
   autostart.rs   开机自启：计划任务 COM / Run 键 / 自检自愈
   baseline.rs    像素基线：渲染快照与逐字节比对
   bot.rs         外部控制：命名管道 \\.\pipe\input-tip-ng-bot
+  d2d.rs         D2D/DWrite 公共件：颜色换算、宽字符、工厂创建（两个绘制栈共用）
   icon.rs        应用图标：多尺寸 ICO 生成与内嵌取用
   ime.rs         输入法状态：IMM 优先、WM_IME_CONTROL 兜底、按进程记忆
   inject.rs      注入式光标：远程加载、共享内存、跨位宽
