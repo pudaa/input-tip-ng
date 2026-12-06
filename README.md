@@ -577,4 +577,7 @@ PLAN.md          阶段计划、验收矩阵、技术决策、逐轮记录
 
 ## 许可证
 
-AGPL-3.0-only。参考自 abgox/InputTip 的产品行为与配置语义。
+本项目以 **AGPL-3.0-only** 发布，许可证正文见 [LICENSE](LICENSE)。
+
+产品行为与配置语义参考自 [abgox/InputTip](https://github.com/abgox/InputTip)（同为 AGPL-3.0）；
+设置窗口的线性图标来自 [Lucide](https://lucide.dev)（ISC 许可），许可见 [LICENSE-lucide.txt](LICENSE-lucide.txt)。

@@ -43,6 +43,11 @@ pwsh -File tools\build.ps1 -NoStart
 于是 `target/`、`%TEMP%` 里由低完整性会话新建的东西也一律变 Low。低完整性进程拉高标签需要
 `SeRelabelPrivilege`（管理员），普通令牌执行 `icacls /setintegritylevel` 会 `拒绝访问`。
 
+**2026-12-06 复测（标签状态已经变了，先测再判断）**：`D:\` 与 `D:\Codes` 都已无强制完整性标签，
+只有仓库根 `D:\Codes\input-tip-ng` 自己还带 `Mandatory Label\Low ...(OI)`（只继承到文件、不继承到子目录），
+于是 `target\release`（其中建的文件）仍是 Low，而 `.tmp` 是 Medium —— 这正是「Low 进程往 `.tmp`、`%TEMP%`
+写东西报拒绝访问」的原因。所以中转这一步现在仍然必要，别因为 `D:\Codes` 没标签就删掉它。
+
 所以 `build.ps1` 不再依赖「target\release 是 Medium」这个前提：它把 exe 复制到**仓库所在盘的根**
 （`D:\input-tip-ng-stage`，盘根默认是 Medium）再 `Move-Item` 进仓库。跨目录**同卷** Move 不会
 重新应用继承，标签跟着文件走；如果中转放在 `%TEMP%`（另一块盘），Move 会退化成复制，又被仓库
@@ -74,3 +79,4 @@ icacls "D:\Codes\input-tip-ng\input-tip-ng.exe" /setintegritylevel Medium
 | `.tmp/` | 临时探针脚本、测试页面 | 否 |
 | `input-tip-ng.exe` | 部署产物 | 否 |
 | `%LOCALAPPDATA%\input-tip-ng\` | 运行数据：config.ini、logs、bin（释放的钩子 DLL） | — |
+| `D:\input-tip-ng-stage\` | 部署中转目录（`build.ps1` 每次建、用完不删，见上节） | — |

@@ -43,6 +43,11 @@ function Place-Medium($src, $dst) {
     if (Test-Path $dst) { Remove-Item $dst -Force -Confirm:$false }
     Move-Item $stage $dst
     if (-not (Test-Path $dst)) { Fail "改名失败：$dst" }
+
+    # 中转目录用完就收：它在仓库外（盘根），留着就是一个长期存在、没人记得来历的空目录。
+    # 只删「空目录」这一步不做递归 —— 万一 .stage-* 没搬走（Move 失败），这里会静默跳过，
+    # 文件留在原地便于照着报错排查，而不是被一起删掉。
+    Remove-Item $stageDir -Force -ErrorAction SilentlyContinue
 }
 
 Push-Location $root
