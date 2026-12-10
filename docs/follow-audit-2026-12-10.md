@@ -95,6 +95,8 @@ caret 日志抓到现场：
 | `src/caret/mod.rs` | 新增 `plausible()`：光标矩形必须落在前台窗口内（±48px） | 假光标 / 隐藏窗口 / TSF 指着旧文档时，图标不该飞过去 |
 | `src/app/decide.rs` | 不可用样本（101 或越界）降级成「没拿到」，限流记一条 `丢弃不可用光标` | 错误位置不能被 hold 钉住 |
 | `src/app/decide.rs` | 飞行中（`speed>200`）跳过完整探测、IME 缓存复用上限 250ms | 切应用那 200ms 不再被 UIA / SendMessageTimeout 卡成 20—40ms 一拍 |
+| `src/motion.rs` | `MAX_SPEED` 4500 → **7000px/s**、远档 ω 34 → 42、中档 60 → 70 | 12-10 反馈「飞行有点慢」；1200px 约 175ms |
+| `src/app/decide.rs` `tick.rs` | 换前景窗口时 `switch_at` + 清跨进程缓存；头 500ms 无光标且指针没动就先不显示 | 修「一进鲸坞图标不在光标侧，敲一下才吸附」 |
 
 ### 3.1 现在的手感（6ms 一拍，跟光标）
 
@@ -119,7 +121,9 @@ caret 日志抓到现场：
 
 ## 5. 还欠的（下一轮）
 
-1. **Office 没有可用的第二路光标**：`[inject] exes` 与 `BUILTIN_INJECT_EXES` 都不含 `WINWORD.EXE`/`POWERPNT.EXE`，
+1. **Office 没有可用的第二路光标**（12-10 只读探针实测：`--estimate-test <WINWORD pid> 0` 命中的是功能区
+   那个 393×22 的输入框，推算点 `(1147,21)` —— **Word 文档区不是 Edit 元素**，所以「文本+字体推算」
+   对文档区无效，GTI 灭拍只能 hold）。原计划：`[inject] exes` 与 `BUILTIN_INJECT_EXES` 都不含 `WINWORD.EXE`/`POWERPNT.EXE`，
    `[caret] estimate=false` 关掉了推算，`anchor` 只认 Edit/TextPattern 且要求小于窗口一半（Word 文档区必然被拒）。
    建议按此顺序试：①把 Office 加进注入名单实测 TSF（日志 `st=` 直接看状态码）；②UIA `TextPattern2` 专用路径。
 2. **鲸坞里偏移偏大**：注入给的是 TSF 行盒矩形，跟随偏移按它算；需要拿真实截图逐像素比对锚点盒子（`robot` 的
