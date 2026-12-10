@@ -33,6 +33,11 @@ pwsh -File tools\build.ps1 -NoStart
 5. 检查新 exe 的完整性标签，发现是 Low 就警告（见下）
 6. 启动 `--autostart`
 
+构建完成后还有一道闸：**产物比源码旧就直接失败**。cargo 靠 mtime 判断要不要重编，
+编辑器或写入工具如果保留/回填时间戳，`cargo build` 会静默跳过（打印 `Finished in 0.10s`），
+于是「部署成功、跑的还是旧代码」。2026-12-10 连踩三次，才把这道检查补上。
+看到这条失败时，先把源码时间戳更新（或 `touch` 一下）再重跑。
+
 ## 一个必须知道的环境坑：低完整性标签
 
 如果工作目录被打了 `Mandatory Label\Low Mandatory Level`（沙箱工具会这么干），

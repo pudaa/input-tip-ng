@@ -46,6 +46,14 @@ try {
     if ($LASTEXITCODE -ne 0) { Fail 'cargo build 失败' }
     if (-not (Test-Path $built)) { Fail "没有产物：$built" }
 
+    # 产物比源码旧 = 这次根本没有重编。cargo 靠 mtime 判断，编辑器/工具若保留时间戳会静默跳过，
+    # 结果就是「部署成功、跑的还是旧代码」—— 这种坑最难查（2026-12-10 连踩三次），宁可直接失败。
+    $newest = Get-ChildItem -Path (Join-Path $root 'src'), (Join-Path $root 'hook') -Recurse -File -Filter *.rs |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($newest -and (Get-Item $built).LastWriteTime -lt $newest.LastWriteTime) {
+        Fail ('产物比源码旧，这次没有重编（最新源文件：' + $newest.Name + '）。先更新源码时间戳再重跑。')
+    }
+
     Write-Host '== 2/6 停止运行中的实例 =='
     if (Test-Path $exe) { & $exe --exit 2>$null | Out-Null }
     $waited = 0
