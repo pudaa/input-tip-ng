@@ -150,7 +150,10 @@ fn heavy_cached() -> Option<(RECT, &'static str)> {
 /// 都退成跟鼠标 —— 用户看到的就是「弹去鼠标再弹回」。GTI 便宜到可以每拍都问，
 /// Word / Edit 这类窗口的光标就一直读得到。
 pub fn quick() -> Option<RECT> {
-    let (hwnd, caret) = gti::caret()?;
+    let Some((hwnd, caret)) = gti::caret() else {
+        // GTI 没有（Word 的闪烁灭拍就是这样）：MSAA 只多几次 COM 调用，比退回鼠标强
+        return msaa::caret();
+    };
     let mut pt = POINT { x: caret.left, y: caret.top };
     unsafe {
         if !ClientToScreen(hwnd, &mut pt).as_bool() {
@@ -189,6 +192,14 @@ pub fn rect() -> Option<RECT> {
     // 注入式读取（默认关闭）：只对真正的 Win32 编辑控件有效
     if let Some(r) = inject_cached() {
         record("inject");
+        return Some(r);
+    }
+    // MSAA 的 caret 对象：Office / Win32 控件上只要几次 COM 调用（微秒级），
+    // 12-10 实测 Word 里它和 GTI 给的是同一个光标（(1479,1046) 完全一致）。
+    // 放在 UIA 之前：UIA 一次 10—30ms，而 Word 的 GTI 会随光标闪烁灭拍 ——
+    // 这一路正好补上，不必动辄退回鼠标。注入命中的程序（Chromium 系）走不到这里。
+    if let Some(r) = msaa::caret() {
+        record("msaa");
         return Some(r);
     }
     if let Some((r, src)) = heavy_cached() {

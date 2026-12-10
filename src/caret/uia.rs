@@ -82,7 +82,13 @@ fn cached_pattern<T: windows::core::Interface>(auto: &IUIAutomation, id: windows
         cache.AddPattern(UIA_TextPattern2Id).ok()?;
         cache.AddPattern(UIA_TextPatternId).ok()?;
         let focused = auto.GetFocusedElementBuildCache(&cache).ok()?;
-        focused.GetCachedPatternAs::<T>(id).ok()
+        if let Some(p) = focused.GetCachedPatternAs::<T>(id).ok() {
+            return Some(p);
+        }
+        // Office（Word / PowerPoint）的 UIA 提供者不支持「缓存请求」：GetCachedPatternAs 直接 E_FAIL。
+        // 但 current 路径是好的（--probe 实测 textPattern2/textPattern 都为 true），
+        // 12-10 之前 uia= 一直「不可用」就是卡在这一行，连试都没试过 current。
+        auto.GetFocusedElement().ok()?.GetCurrentPatternAs::<T>(id).ok()
     }
 }
 
