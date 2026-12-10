@@ -83,6 +83,25 @@ pub fn inject_diag() -> (i32, i32, i32, i64) {
     INJECT_DIAG.with(|c| c.get())
 }
 
+/// 光标矩形是否落在前台窗口范围内（留 `PAD` 像素余量）。
+///
+/// 为什么需要这道校验：注入通道会在拿不到时「沿用」上一次结果；Windows 的假光标、
+/// 隐藏/离屏窗口，以及「切走之后 TSF 还指着旧文档」，都会给出**屏幕别处**的矩形。
+/// 12-10 实测：Weixin.exe 报 `(2559,1439)`（第二块竖屏），图标一路飞过去再被 hold 钉住，
+/// 用户看到的就是「选个应用图标飘到屏幕角落」。
+///
+/// 查不到前台窗口时一律放行：宁可跟错，也别在系统接口偶发失败时把提示直接掐掉。
+pub fn plausible(rect: &RECT) -> bool {
+    const PAD: i32 = 48;
+    let Some(fg) = foreground_rect() else {
+        return true;
+    };
+    rect.left >= fg.left - PAD
+        && rect.right <= fg.right + PAD
+        && rect.top >= fg.top - PAD
+        && rect.bottom <= fg.bottom + PAD
+}
+
 /// 这一拍注入通道给的是不是「沿用上次结果」（DLL 状态码 101）。
 ///
 /// 回车清空输入框这种时刻，TSF 会短暂给不出位置，DLL 就把上一次的矩形当结果返回。

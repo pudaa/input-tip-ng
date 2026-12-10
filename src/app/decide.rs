@@ -153,10 +153,14 @@ pub(super) struct CaretProbe {
 /// 沿用上一次的探测结果就够了；指针停下来再重新问，打字场景不受影响。
 pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSample) -> CaretProbe {
     // 打字期间一律走完整探测：指针哪怕有 1px 抖动，也不能因此退化成「只看 GTI 缓存」
+    // 但**飞行中**（弹簧还在高速移动）不探测：UIA/算式一次 10—30ms，正好把 6ms 的
+    // 节拍卡成 20—40ms —— 那就是「切应用那一下掉帧」。这 200ms 里光标不会跑到别处，
+    // 沿用上一拍的位置，落地后再重新问。
+    let flying = rt.motion.speed() > 200.0;
     let need_probe = match follow {
         FollowMode::Mouse => false,
-        FollowMode::Caret => true,
-        FollowMode::Auto => !ptr.active || rt.typing,
+        FollowMode::Caret => !flying,
+        FollowMode::Auto => (!ptr.active || rt.typing) && !flying,
     };
     let (real_caret, real_source) = if follow == FollowMode::Mouse {
         (None, "none")
@@ -180,12 +184,38 @@ pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSam
     };
     let probe = real_caret;
     let probe_source = real_source;
-    let (mut caret, mut source) = (real_caret, real_source);
+    // 两个「不能当本拍光标」的判据，命中就当成没拿到，交给下面的沿用逻辑：
+    // ① DLL 说是沿用（状态码 101）—— 位置是上一次的真结果，不是现在这一刻的；
+    // ② 位置不在前台窗口范围内 —— 假光标、隐藏窗口、切走之后 TSF 还指着旧文档。
+    // 用它当移动目标就是「图标飘到屏幕角落」，刷新 last_real 则会把错误位置钉住。
+    let unusable = match real_caret {
+        Some(r) => {
+            (real_source == "inject" && caret::inject_stale()) || !crate::caret::plausible(&r)
+        }
+        None => false,
+    };
+    if unusable
+        && rt
+            .last_miss
+            .map(|t| ptr.at.duration_since(t).as_secs() >= 5)
+            .unwrap_or(true)
+    {
+        rt.last_miss = Some(ptr.at);
+        log::write(
+            "caret",
+            "debug",
+            &format!(
+                "丢弃不可用光标 src={real_source} rect={:?}",
+                real_caret.map(|r| (r.left, r.top, r.right, r.bottom))
+            ),
+        );
+    }
+    let (mut caret, mut source) = if unusable {
+        (None, real_source)
+    } else {
+        (real_caret, real_source)
+    };
     let mut held = false;
-    // 注入通道会在拿不到时「沿用上次结果」（DLL 状态码 101）。那不是本拍的光标：
-    // 回车清空输入框后光标已经跳到行首，DLL 还能把旧矩形当结果返回，图标就停在
-    // 原处不回来。这里把它降级成「不算新样本」，宿主的桥接窗口才有机会正常到期。
-    let stale = real_source == "inject" && caret::inject_stale();
     // 真光标偶尔会漏一拍（滚动、焦点切换、目标进程忙），这时先沿用 LAST_REAL_HOLD_MS
     // 内的旧位置。不加这层的话，auto 模式会立刻改用鼠标，牌子在两个位置之间来回跳，
     // 比不跟还难受。
@@ -219,7 +249,7 @@ pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSam
         }
     }
     if let Some(r) = caret {
-        if !held && !stale {
+        if !held {
             rt.last_real = Some((r, ptr.at));
             rt.last_real_pointer = ptr.pos;
         }
@@ -297,8 +327,16 @@ pub(super) fn sample_state(
     pointer_active: bool,
     switched: bool,
 ) -> InputState {
+    // 飞行中（切应用刚落地那 200ms）复用 IME 缓存：Chromium 的 IME 窗口忙时单次
+    // SendMessageTimeout 能到几十毫秒，每拍问一次等于把跟随节拍按在 20—40ms 上。
+    // 用 250ms 的上限兜住，落地之后照常每拍探。
+    let flying = rt.motion.speed() > 200.0;
+    let fresh = rt
+        .ime_cache
+        .map(|(at, _)| Instant::now().duration_since(at).as_millis() < 250)
+        .unwrap_or(false);
     match rt.ime_cache {
-        Some((_, cached)) if pointer_active && !switched => cached,
+        Some((_, cached)) if !switched && fresh && (pointer_active || flying) => cached,
         _ => {
             let fresh = ime::detect(fg);
             rt.ime_cache = Some((Instant::now(), fresh));
