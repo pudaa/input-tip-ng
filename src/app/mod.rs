@@ -150,6 +150,8 @@ struct Runtime {
     motion_inertial: bool,
     /// 收起时窗口所在的位置与时刻：重新上屏从这里起飞，而不是硬切到新坐标
     last_win: Option<((i32, i32), Instant)>,
+    /// 上一次换前台窗口的时刻：切过来的头 500ms 里光标常常还没就绪（见 tick 的 warming）
+    switch_at: Option<Instant>,
     /// 上一拍推进的时间：弹簧要真实 dt，不能假设固定 6ms
     motion_at: Instant,
     /// 上一帧「姿势」重画的时间：限制脸的重画频率，把节拍留给位置
@@ -260,7 +262,8 @@ fn take_tick_cost() -> (f32, u32, f32) {
 /// 只看 tick 耗时（1ms 上下）会漏掉「等太久」这一类卡顿。
 fn tick_gap() -> (f32, f32) {
     let (min, max) = TICK_GAP.with(|c| c.replace((f32::MAX, 0.0)));
-    (if min.is_finite() { min } else { 0.0 }, max)
+    // f32::MAX 本身是 finite，别用 is_finite 判空；用「小到不可能是真实间隔」当哨兵
+    (if min < 1.0e6 { min } else { 0.0 }, max)
 }
 
 /// 一拍：判断该不该显示、显示什么
@@ -609,6 +612,7 @@ pub fn run(autostarted: bool) -> i32 {
                 motion: Box::new(crate::motion::Spring::solid()),
                 motion_inertial: false,
                 last_win: None,
+                switch_at: None,
                 motion_at: Instant::now(),
                 pose_at: None,
                 paint_speed: 0.0,

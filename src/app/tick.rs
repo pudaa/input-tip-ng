@@ -140,7 +140,14 @@ pub(super) fn tick_inner() {
     // （实测 12-01 22:38:28 那条 src=mouse，就是 explorer → QQ 的第一拍：
     //   TSF 报 st=3 无焦点 context，last_good 已过期 15 秒。）
     // 只管 Auto：caret 模式本来就不跟鼠标，照旧立刻收起。
-    if switched && probe.caret.is_none() && follow == FollowMode::Auto {
+    // 切过来的头 500ms 里，光标常常还没就绪：Chromium 的无障碍树、Office 的 TSF
+    // 都要被「敲一下」才亮。这段时间若退回鼠标，图标会先出现在指针旁边、等真光标
+    // 出来再飞过去 —— 用户看到的就是「一进鲸坞图标不在光标侧」。宁可不显示，也不猜。
+    let warming = rt
+        .switch_at
+        .map(|t| Instant::now().duration_since(t).as_millis() < 500)
+        .unwrap_or(false);
+    if probe.caret.is_none() && follow == FollowMode::Auto && (switched || (warming && !ptr.active)) {
         return;
     }
 

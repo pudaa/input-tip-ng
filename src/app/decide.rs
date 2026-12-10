@@ -74,6 +74,11 @@ pub(super) fn foreground(rt: &mut Runtime) -> Option<Foreground> {
         rt.last_proc = process::name(fg).unwrap_or_default();
         // 换了前台窗口，上一个窗口的 caret 结论不再适用
         rt.probe_cache = None;
+        // 跨进程缓存（UIA/注入各 80ms/20ms）也要清：否则切过去的头几拍拿到的
+        // 还是上一个窗口的结论，图标会先摆到那儿再弹回光标
+        caret::invalidate_cache();
+        // 记下切换时刻：头 500ms 里光标多半还没就绪，先别退回鼠标（见 tick 的 warming）
+        rt.switch_at = Some(Instant::now());
         // 同理，上一拍的坐标也不能再沿用：留着会让牌子先跳到旧窗口的光标处，
         // 再挪回新窗口（1000ms 的 hold 窗口足够装下这次跳变）
         rt.last_real = None;

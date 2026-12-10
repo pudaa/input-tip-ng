@@ -20,18 +20,18 @@
 //!
 //! 具体用哪个由上层决定（app 按当前皮肤是否有身体来选），这一层不认识 robot，也不碰窗口。
 
-/// 速度上限（像素/秒）。4500 ≈ 每 6ms 拍 27px：1200px 的大跳变约 260ms 走完，
-/// 够看出轨迹，又不至于让人等。想更飘就把跟光标那几档的 ω 调小，别动这个上限。
-pub const MAX_SPEED: f32 = 4500.0;
+/// 速度上限（像素/秒）。7000 ≈ 每 6ms 拍 42px：1200px 约 175ms 走完。
+/// 2026-12-10 老大反馈「飞行有点慢」，从 4500 提上来 —— 再快（≥9000）就回到「看不出轨迹」了。
+pub const MAX_SPEED: f32 = 7000.0;
 
 /// 跟光标时的弹簧分档：(位移上限像素, ω)。ζ 固定 1.0（临界阻尼、不过冲）。
 ///
 /// | 位移 | 典型场景 | 到位时间（90%） |
 /// | --- | --- | --- |
 /// | ≤24px | 同一行里打字 | ≈35ms |
-/// | ≤120px | 换行、短跳 | ≈65ms |
-/// | 更远 | 点击定位、切应用 | ≈110ms（远距还会被 MAX_SPEED 压到 200ms 上下） |
-const CARET_TIERS: [(f32, f32); 3] = [(24.0, 110.0), (120.0, 60.0), (f32::MAX, 34.0)];
+/// | ≤120px | 换行、短跳 | ≈55ms |
+/// | 更远 | 点击定位、切应用 | ≈90ms（远距会被 MAX_SPEED 压到 130—175ms） |
+const CARET_TIERS: [(f32, f32); 3] = [(24.0, 110.0), (120.0, 70.0), (f32::MAX, 42.0)];
 
 /// 按这一步要跨多远挑 ω：距离越大越软，轨迹越明显
 fn caret_omega(dist: f32) -> f32 {
@@ -259,14 +259,19 @@ mod tests {
         assert_eq!(s.speed(), 0.0);
     }
 
+    /// 一拍（dt 毫秒）最多能走多少像素 + 2px 取整余量：跟着 MAX_SPEED 走，改限速不用改测试
+    fn cap_for(dt_ms: f32) -> i32 {
+        (MAX_SPEED * dt_ms / 1000.0).ceil() as i32 + 2
+    }
+
     #[test]
     fn spring_never_teleports() {
         // 旧版 max_lag：跳 1000px 的第一拍就把位置摆到 820px 处（瞬移）。
-        // 现在第一拍最多走 max_speed × dt = 4500 × 0.016 ≈ 72px。
+        // 现在第一拍最多走 max_speed × dt，与限速常数严格绑定。
         let mut s = Spring::inertial();
         s.reset((0, 0));
         let p = s.step((1000, 0), 0.016);
-        assert!(p.0 <= 72, "第一拍挪了 {}px，这是瞬移不是移动", p.0);
+        assert!(p.0 <= cap_for(16.0), "第一拍挪了 {}px，这是瞬移不是移动", p.0);
         assert!(p.0 > 0, "第一拍应该已经动了");
         // 而且不能越过目标
         assert!(p.0 <= 1000);
@@ -280,7 +285,7 @@ mod tests {
         let mut prev = 0;
         for _ in 0..40 {
             let p = s.step((2000, 0), 0.004);
-            assert!(p.0 - prev <= 19, "单个子步挪了 {}px，超过限速", p.0 - prev);
+            assert!(p.0 - prev <= cap_for(4.0), "单个子步挪了 {}px，超过限速", p.0 - prev);
             prev = p.0;
         }
     }
@@ -330,7 +335,7 @@ mod tests {
         s.set_caret(true);
         s.reset((0, 0));
         let first = s.step((900, 0), 0.006);
-        assert!(first.0 <= 30, "大跳变第一拍挪了 {}px，等于硬切", first.0);
+        assert!(first.0 <= cap_for(6.0), "大跳变第一拍挪了 {}px，等于硬切", first.0);
         let mut ticks = 1;
         while s.step((900, 0), 0.006) != (900, 0) && ticks < 400 {
             ticks += 1;
