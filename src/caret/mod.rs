@@ -83,6 +83,16 @@ pub fn inject_diag() -> (i32, i32, i32, i64) {
     INJECT_DIAG.with(|c| c.get())
 }
 
+/// 这一拍注入通道给的是不是「沿用上次结果」（DLL 状态码 101）。
+///
+/// 回车清空输入框这种时刻，TSF 会短暂给不出位置，DLL 就把上一次的矩形当结果返回。
+/// 宿主若把它当成新样本，等于把「沿用的时刻」记成「又看见光标」，桥接窗口永远
+/// 不到期 —— 图标就停在旧位置不回来（2026-12-10 复现）。
+pub fn inject_stale() -> bool {
+    // (DLL 内耗时微秒, TSF 状态码, 原因码)：101 = 成功但沿用了上次结果
+    crate::inject::last_diag().1 == 101
+}
+
 /// 让下一拍强制重新查询（IME 组合期各接口可能返回停滞的矩形）
 pub fn invalidate_cache() {
     HEAVY_CACHE.with(|slot| *slot.borrow_mut() = None);

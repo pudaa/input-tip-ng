@@ -144,10 +144,12 @@ struct Runtime {
     last_drawn: Option<Look>,
     /// 「文字牌显示于」诊断日志的限流时间：跟手时每 6ms 一条会把日志写爆
     show_log_at: Option<Instant>,
-    /// 落点推进器：文字牌/圆点是 Snap，机器人是 Spring（见 `motion` 模块）
+    /// 落点推进器：一律弹簧，参数分「有惯性（机器人）/ 临界阻尼（平面皮肤）」
     motion: Box<dyn crate::motion::Motion>,
-    /// 当前推进器是不是弹簧（换皮肤时重建）
-    motion_is_spring: bool,
+    /// 当前推进器用的是不是带惯性的那组（换皮肤时重建）
+    motion_inertial: bool,
+    /// 收起时窗口所在的位置与时刻：重新上屏从这里起飞，而不是硬切到新坐标
+    last_win: Option<((i32, i32), Instant)>,
     /// 上一拍推进的时间：弹簧要真实 dt，不能假设固定 6ms
     motion_at: Instant,
     /// 上一帧「姿势」重画的时间：限制脸的重画频率，把节拍留给位置
@@ -575,8 +577,9 @@ pub fn run(autostarted: bool) -> i32 {
                 ime_cache: None,
                 last_drawn: None,
                 show_log_at: None,
-                motion: Box::new(crate::motion::Snap::new()),
-                motion_is_spring: false,
+                motion: Box::new(crate::motion::Spring::solid()),
+                motion_inertial: false,
+                last_win: None,
                 motion_at: Instant::now(),
                 pose_at: None,
                 paint_speed: 0.0,

@@ -182,6 +182,10 @@ pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSam
     let probe_source = real_source;
     let (mut caret, mut source) = (real_caret, real_source);
     let mut held = false;
+    // 注入通道会在拿不到时「沿用上次结果」（DLL 状态码 101）。那不是本拍的光标：
+    // 回车清空输入框后光标已经跳到行首，DLL 还能把旧矩形当结果返回，图标就停在
+    // 原处不回来。这里把它降级成「不算新样本」，宿主的桥接窗口才有机会正常到期。
+    let stale = real_source == "inject" && caret::inject_stale();
     // 真光标偶尔会漏一拍（滚动、焦点切换、目标进程忙），这时先沿用 LAST_REAL_HOLD_MS
     // 内的旧位置。不加这层的话，auto 模式会立刻改用鼠标，牌子在两个位置之间来回跳，
     // 比不跟还难受。
@@ -215,7 +219,7 @@ pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSam
         }
     }
     if let Some(r) = caret {
-        if !held {
+        if !held && !stale {
             rt.last_real = Some((r, ptr.at));
             rt.last_real_pointer = ptr.pos;
         }

@@ -31,9 +31,17 @@ pub(super) struct Motion {
     pub win: Option<(i32, i32)>,
 }
 
+/// 重新上屏时「从上次消失的地方飞过去」的两个门槛。
+///
+/// 离开太久（隔了半分钟再出现）还从旧位置滑过来只会让人莫名其妙；距离太远
+/// （跨屏、换到另一块显示器）飞过去像一道流星。两种都退回「直接落位 + 淡入」。
+const REAPPEAR_HOLD_MS: u128 = 1500;
+const REAPPEAR_MAX_PX: i64 = 1600;
+
 /// 推进落点。
 ///
-/// 文字牌/圆点是 Snap（立刻到位），机器人是 Spring（有惯性，会被甩出去再拉回）。
+/// 一律是弹簧，参数由「有没有身体」决定：机器人带惯性，平面皮肤临界阻尼。
+/// 以前只有机器人有推进器、其余是 Snap，于是换个皮肤就完全没有过渡。
 /// 推进必须**每拍**都跑：只在换内容时推进的话，指针一停，弹簧走到半路就冻住了。
 pub(super) fn advance_motion(
     rt: &mut Runtime,
@@ -42,27 +50,35 @@ pub(super) fn advance_motion(
     desired: Option<(i32, i32)>,
     now: Instant,
 ) -> Motion {
-    // 换皮肤时换推进器：只有机器人有弹簧，其余立刻到位
-    let want_spring = rt
+    // 换皮肤时换推进器：只有「有身体」的皮肤才带惯性，平面皮肤用临界阻尼。
+    // 但两者都是弹簧 —— 位移是跟随的行为，不该由画什么来决定有没有过渡。
+    let want_inertial = rt
         .styles
         .iter()
         .find(|(s, _)| *s == state)
         .map(|(_, l)| matches!(l, Look::Robot { .. }))
         .unwrap_or(false);
-    if want_spring != rt.motion_is_spring {
-        rt.motion_is_spring = want_spring;
-        rt.motion = if want_spring {
-            skin::robot::motion()
+    if want_inertial != rt.motion_inertial {
+        rt.motion_inertial = want_inertial;
+        rt.motion = if want_inertial {
+            Box::new(crate::motion::Spring::inertial())
         } else {
-            Box::new(crate::motion::Snap::new())
+            Box::new(crate::motion::Spring::solid())
         };
-        if let Some(d) = desired {
-            rt.motion.reset(d);
+        // 新推进器从「屏幕上现在的位置」接着走。少了这一步，换皮肤那一拍会从
+        // (0,0) 被 prime 到目标上，看起来像硬切。
+        if rt.last_show.is_some() {
+            if let Some((x, y)) = present::current_pos() {
+                let (ix, iy) = present::current_inset();
+                rt.motion.reset((x + ix, y + iy));
+            }
         }
     }
 
-    // 跟光标时用更硬的弹簧（打字要贴手）；跟鼠标保留甩动手感
+    // 跟光标时按距离分档（小步贴手、大跳看得见轨迹）；跟鼠标保留甩动手感
     rt.motion.set_caret(!use_mouse);
+    // motion 算的是「锚点该在哪」；窗口坐标要减掉锚点相对画布的偏移
+    let inset = present::current_inset();
     let dt = Instant::now()
         .duration_since(rt.motion_at)
         .as_secs_f32()
@@ -70,17 +86,41 @@ pub(super) fn advance_motion(
     rt.motion_at = now;
     let pos_now = match (desired, rt.last_show.is_some()) {
         (Some(d), true) => Some(rt.motion.step(d, dt)),
-        // 还没上过屏：直接落到位，别让牌子从屏幕别处飞进来
-        (Some(d), false) => {
-            rt.motion.reset(d);
-            Some(d)
-        }
+        // 重新上屏：从「上次收起时窗口所在的位置」起飞。直接 reset(d) 就是把新坐标
+        // 硬切上去 —— 点任务栏再点回来、切应用都能看到这一下。
+        (Some(d), false) => Some(match reappear_from(rt, d, inset, now) {
+            Some(from) => {
+                rt.motion.reset(from);
+                rt.motion.step(d, dt)
+            }
+            None => {
+                rt.motion.reset(d);
+                d
+            }
+        }),
         (None, _) => None,
     };
-    // motion 算的是「锚点该在哪」；窗口坐标要减掉锚点相对画布的偏移
-    let inset = present::current_inset();
     let win_pos = pos_now.map(|(x, y)| (x - inset.0, y - inset.1));
     Motion { pos: pos_now, win: win_pos }
+}
+
+/// 重新上屏的起飞点（锚点坐标）：刚消失不久、距离不离谱时才有。
+///
+/// 没有它，`advance_motion` 只能把弹簧重置到新目标 —— 那就是硬切。有了它，图标
+/// 从「刚才消失的地方」飞到新光标处，中间那一段就是用户要的过渡。
+fn reappear_from(
+    rt: &Runtime,
+    target: (i32, i32),
+    inset: (i32, i32),
+    now: Instant,
+) -> Option<(i32, i32)> {
+    let ((x, y), at) = rt.last_win?;
+    if now.duration_since(at).as_millis() > REAPPEAR_HOLD_MS {
+        return None;
+    }
+    let from = (x + inset.0, y + inset.1);
+    let dist = (from.0 - target.0).abs() as i64 + (from.1 - target.1).abs() as i64;
+    if dist == 0 || dist > REAPPEAR_MAX_PX { None } else { Some(from) }
 }
 
 // ---------------------------------------------------------------- 重画
@@ -278,6 +318,11 @@ pub(super) fn move_if_needed(rt: &mut Runtime, win_pos: Option<(i32, i32)>) {
 
 /// 请求淡出：动画结束后由 symbol 内部真正隐藏
 pub(super) fn fade_out(rt: &mut Runtime) {
+    // 记下「消失时窗口在哪」：下次上屏要从这里飞过去（见 reappear_from）。
+    // 必须在 begin_hide 之前取 —— 淡出跑完 FRAME 会被清掉，那时就查不到了。
+    if let Some((x, y)) = present::current_pos() {
+        rt.last_win = Some(((x, y), Instant::now()));
+    }
     let _ = present::begin_hide(hwnd_of(rt));
     rt.last_show = None;
 }
