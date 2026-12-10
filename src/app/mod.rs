@@ -152,6 +152,11 @@ struct Runtime {
     last_win: Option<((i32, i32), Instant)>,
     /// 上一次换前台窗口的时刻：切过来的头 500ms 里光标常常还没就绪（见 tick 的 warming）
     switch_at: Option<Instant>,
+    /// 最近一次「像样」的光标高度（像素）。
+    ///
+    /// 注入（TSF）在 Word 里只给 x/y，高度是 0（DLL 兜底成 8），而 GTI 给的是 24。
+    /// 高度决定垂直居中，拿 8 去摆会让图标偏高 7px —— 这里记住 GTI 那种真高度来补齐。
+    caret_h: i32,
     /// 上一拍推进的时间：弹簧要真实 dt，不能假设固定 6ms
     motion_at: Instant,
     /// 上一帧「姿势」重画的时间：限制脸的重画频率，把节拍留给位置
@@ -613,6 +618,7 @@ pub fn run(autostarted: bool) -> i32 {
                 motion_inertial: false,
                 last_win: None,
                 switch_at: None,
+                caret_h: 0,
                 motion_at: Instant::now(),
                 pose_at: None,
                 paint_speed: 0.0,

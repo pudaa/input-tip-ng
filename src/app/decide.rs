@@ -255,6 +255,16 @@ pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSam
             }
         }
     }
+    // 高度补齐：注入在 Word 里给的是 0（兜底 8），而垂直居中要用真行高。
+    // 规则很简单 —— 像样的高度（≥10px）记下来，矮的就用记住的那个补上。
+    if let Some(r) = caret.as_mut() {
+        let h = r.bottom - r.top;
+        if h >= 10 {
+            rt.caret_h = h;
+        } else if rt.caret_h > 10 {
+            r.bottom = r.top + rt.caret_h;
+        }
+    }
     if let Some(r) = caret {
         if !held {
             rt.last_real = Some((r, ptr.at));
