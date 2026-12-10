@@ -229,6 +229,17 @@ thread_local! {
     static MOVE_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
     /// 重新渲染 + UpdateLayeredWindow 的耗时
     static PAINT_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
+    /// 跨进程探测（caret）的耗时：跟随掉帧几乎都出在这条链上
+    static PROBE_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
+    /// 输入法状态探测（SendMessageTimeout）的耗时
+    static IME_COST: std::cell::Cell<(f32, u32, f32)> = const { std::cell::Cell::new((0.0, 0, 0.0)) };
+    /// 相邻两拍的实际间隔（毫秒）：最短 / 最长。
+    ///
+    /// 平均值骗人：空闲 20ms、飞行 6ms 混在一个窗口里，看不出「跟随到底跑没跑满」。
+    /// 最短间隔才是「节拍能多快」，最长间隔是「掉帧有多狠」。
+    static TICK_GAP: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((f32::MAX, 0.0)) };
+    /// 上一拍开始的时刻
+    static TICK_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 fn add_cost(slot: &'static std::thread::LocalKey<std::cell::Cell<(f32, u32, f32)>>, ms: f32) {
@@ -243,9 +254,27 @@ fn take_tick_cost() -> (f32, u32, f32) {
     TICK_COST.with(|c| c.replace((0.0, 0, 0.0)))
 }
 
+/// 这一窗的节拍间距（最短 / 最长，毫秒），取完清空。
+///
+/// 最短值回答「跟随有没有跑满 6ms」，最长值回答「掉帧有多狠」——
+/// 只看 tick 耗时（1ms 上下）会漏掉「等太久」这一类卡顿。
+fn tick_gap() -> (f32, f32) {
+    let (min, max) = TICK_GAP.with(|c| c.replace((f32::MAX, 0.0)));
+    (if min.is_finite() { min } else { 0.0 }, max)
+}
+
 /// 一拍：判断该不该显示、显示什么
 fn tick() {
     let t0 = Instant::now();
+    // 先量「和上一拍隔了多久」：跟随有没有跑满 6ms，全看这一对数
+    if let Some(prev) = TICK_AT.with(|c| c.get()) {
+        let gap = t0.duration_since(prev).as_secs_f32() * 1000.0;
+        TICK_GAP.with(|c| {
+            let (min, max) = c.get();
+            c.set((min.min(gap), max.max(gap)));
+        });
+    }
+    TICK_AT.with(|c| c.set(Some(t0)));
     tick::tick_inner();
     let ms = t0.elapsed().as_secs_f32() * 1000.0;
     TICK_COST.with(|c| {

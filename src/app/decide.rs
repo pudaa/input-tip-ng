@@ -165,7 +165,9 @@ pub(super) fn probe_caret(rt: &mut Runtime, follow: FollowMode, ptr: &PointerSam
     let (real_caret, real_source) = if follow == FollowMode::Mouse {
         (None, "none")
     } else if need_probe || rt.probe_cache.is_none() {
+        let t = Instant::now();
         let r = caret::rect();
+        super::add_cost(&super::PROBE_COST, t.elapsed().as_secs_f32() * 1000.0);
         let src = caret::source();
         rt.probe_cache = Some((r, src));
         (r, src)
@@ -338,7 +340,9 @@ pub(super) fn sample_state(
     match rt.ime_cache {
         Some((_, cached)) if !switched && fresh && (pointer_active || flying) => cached,
         _ => {
+            let t = Instant::now();
             let fresh = ime::detect(fg);
+            super::add_cost(&super::IME_COST, t.elapsed().as_secs_f32() * 1000.0);
             rt.ime_cache = Some((Instant::now(), fresh));
             fresh
         }

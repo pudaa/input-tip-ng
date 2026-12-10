@@ -296,12 +296,17 @@ fn log_perf_if_due(rt: &mut Runtime, now: Instant) {
         };
         let mv = MOVE_COST.with(|c| c.replace((0.0, 0, 0.0)));
         let pt = PAINT_COST.with(|c| c.replace((0.0, 0, 0.0)));
+        let (gap_min, gap_max) = super::tick_gap();
+        let pb = super::PROBE_COST.with(|c| c.replace((0.0, 0, 0.0)));
+        let im = super::IME_COST.with(|c| c.replace((0.0, 0, 0.0)));
         log::write(
             "perf",
             "info",
             &format!(
-                "{}；tick 平均 {avg:.2}ms / 最大 {max:.2}ms（{n} 拍）；挪窗口 均/最大 {}；重画 均/最大 {}",
+                "{}；tick 平均 {avg:.2}ms / 最大 {max:.2}ms（{n} 拍）；节拍 最短 {gap_min:.1} / 最长 {gap_max:.1}ms；探测 均/最大 {}；IME 均/最大 {}；挪窗口 均/最大 {}；重画 均/最大 {}",
                 crate::mem::brief(true),
+                fmt2(pb),
+                fmt2(im),
                 fmt2(mv),
                 fmt2(pt)
             ),
